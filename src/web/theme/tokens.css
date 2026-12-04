@@ -1,0 +1,146 @@
+/* 9r-lite design tokens — generated from tokens.json (measured from replica/screens/).
+   Roles, not colours. Components use the Tailwind utilities mapped in tailwind-theme.css
+   (bg-surface, text-text-muted, ...) or var(--9r-*). Raw vars are prefixed --9r-* so the
+   Tailwind @theme mapping never self-references.
+   accent is a neutral placeholder until replica-brand assigns the real brand colour. */
+
+:root {
+  color-scheme: light;
+
+  /* colour roles (light) */
+  --9r-bg: #fdfaf6;
+  --9r-surface: #ffffff;
+  --9r-surface-2: #f4f4f5;
+  --9r-surface-3: #eceef1;
+  --9r-border: #e7e5e0;
+  --9r-border-strong: #d6d3cc;
+  --9r-border-input: #808792;
+  --9r-text: #0a0a0a;
+  --9r-text-muted: #5b6572;
+  --9r-text-faint: #667080;
+  --9r-accent: #44598a;
+  --9r-accent-hover: #37496f;
+  --9r-accent-soft: #e9edf5;
+  --9r-on-accent: #ffffff;
+  --9r-danger: #b42318;
+  --9r-on-danger: #ffffff;
+  --9r-danger-soft: #fee4e2;
+  --9r-success: #067647;
+  --9r-success-soft: #e5faee;
+  --9r-warning: #946200;
+  --9r-warning-soft: #fdf7e5;
+  --9r-info: #0d5ce8;
+  --9r-info-soft: #e9f2ff;
+  --9r-focus-ring: #44598a;
+  --9r-overlay: #0a0a0a;
+
+  /* type */
+  --9r-font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --9r-font-mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  --9r-text-xs: 12px;  --9r-text-xs--line: 16px;
+  --9r-text-sm: 13px;  --9r-text-sm--line: 18px;
+  --9r-text-base: 14px; --9r-text-base--line: 20px;
+  --9r-text-md: 16px;  --9r-text-md--line: 24px;
+  --9r-text-lg: 20px;  --9r-text-lg--line: 28px;
+  --9r-text-xl: 24px;  --9r-text-xl--line: 32px;
+  --9r-text-2xl: 30px; --9r-text-2xl--line: 36px;
+  --9r-text-display: 40px; --9r-text-display--line: 44px;
+
+  /* spacing: 4px base */
+  --9r-space-0: 0px; --9r-space-1: 2px; --9r-space-2: 4px; --9r-space-3: 8px; --9r-space-4: 12px;
+  --9r-space-5: 16px; --9r-space-6: 20px; --9r-space-7: 24px; --9r-space-8: 32px; --9r-space-9: 40px;
+  --9r-space-10: 48px; --9r-space-11: 64px;
+
+  /* radius */
+  --9r-radius-xs: 4px; --9r-radius-sm: 6px; --9r-radius-md: 8px; --9r-radius-lg: 10px;
+  --9r-radius-xl: 14px; --9r-radius-2xl: 18px; --9r-radius-pill: 999px;
+
+  /* shadow */
+  --9r-shadow-card: 0 1px 2px rgba(16, 24, 40, .06), 0 1px 3px rgba(16, 24, 40, .10);
+  --9r-shadow-pop: 0 12px 32px rgba(16, 24, 40, .16);
+  --9r-shadow-modal: 0 24px 48px rgba(16, 24, 40, .24);
+
+  /* motion */
+  --9r-motion-fast: 120ms;
+  --9r-motion-base: 180ms;
+  --9r-motion-slow: 260ms;
+  --9r-motion-ease: cubic-bezier(.2, .8, .2, 1);
+
+  /* layout */
+  --9r-layout-sidebar: 288px;
+  --9r-layout-header: 64px;
+  --9r-layout-content-max: 1280px;
+  --9r-layout-page-pad: 32px;
+}
+
+/* dark: attribute wins, otherwise follow the OS */
+[data-theme="dark"] {
+  color-scheme: dark;
+  --9r-bg: #14120f;
+  --9r-surface: #1b1915;
+  --9r-surface-2: #221f1a;
+  --9r-surface-3: #2a2620;
+  --9r-border: #35322b;
+  --9r-border-strong: #47433a;
+  --9r-border-input: #787469;
+  --9r-text: #f4f1ea;
+  --9r-text-muted: #a7a29a;
+  --9r-text-faint: #8d8779;
+  --9r-accent: #9db1d8;
+  --9r-accent-hover: #b3c4e6;
+  --9r-accent-soft: #232b3a;
+  --9r-on-accent: #10141d;
+  --9r-danger: #f97066;
+  --9r-on-danger: #10141d;
+  --9r-danger-soft: #3a1e1b;
+  --9r-success: #47cd89;
+  --9r-success-soft: #173229;
+  --9r-warning: #f5b942;
+  --9r-warning-soft: #372c14;
+  --9r-info: #84a9ff;
+  --9r-info-soft: #1b263f;
+  --9r-focus-ring: #9db1d8;
+  --9r-overlay: #000000;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --9r-bg: #14120f;
+    --9r-surface: #1b1915;
+    --9r-surface-2: #221f1a;
+    --9r-surface-3: #2a2620;
+    --9r-border: #35322b;
+    --9r-border-strong: #47433a;
+    --9r-border-input: #787469;
+    --9r-text: #f4f1ea;
+    --9r-text-muted: #a7a29a;
+    --9r-text-faint: #8d8779;
+    --9r-accent: #9db1d8;
+    --9r-accent-hover: #b3c4e6;
+    --9r-accent-soft: #232b3a;
+    --9r-on-accent: #10141d;
+    --9r-danger: #f97066;
+    --9r-on-danger: #10141d;
+    --9r-danger-soft: #3a1e1b;
+    --9r-success: #47cd89;
+    --9r-success-soft: #173229;
+    --9r-warning: #f5b942;
+    --9r-warning-soft: #372c14;
+    --9r-info: #84a9ff;
+    --9r-info-soft: #1b263f;
+    --9r-focus-ring: #9db1d8;
+    --9r-overlay: #000000;
+  }
+}
+
+/* base */
+html {
+  font-family: var(--9r-font-sans);
+  color: var(--9r-text);
+  background: var(--9r-bg);
+  -webkit-font-smoothing: antialiased;
+}
+body { margin: 0; font-size: var(--9r-text-base); line-height: var(--9r-text-base--line); }
+::selection { background: var(--9r-accent-soft); color: var(--9r-text); }
+:focus-visible { outline: 2px solid var(--9r-focus-ring); outline-offset: 2px; }

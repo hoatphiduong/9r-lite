@@ -1,0 +1,17 @@
+import "./upstreamTls";
+import { app } from "./app";
+import { PORT, HOST, DATA_DIR } from "./config";
+import { startJobs } from "./jobs";
+
+const displayHost = HOST === "0.0.0.0" || HOST === "::" ? "localhost" : HOST;
+console.log(`[9r-lite] gateway listening on http://${displayHost}:${PORT}`);
+console.log(`[9r-lite] data dir: ${DATA_DIR}`);
+
+startJobs();
+
+export default {
+  port: PORT,
+  hostname: HOST,
+  idleTimeout: 120,
+  fetch: app.fetch,
+};

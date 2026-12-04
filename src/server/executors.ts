@@ -1,0 +1,157 @@
+// Upstream executors: turn a (connection, target) into a signed HTTP request.
+
+import { getProvider, type WireFormat } from "./providers/registry";
+import { decryptSecret } from "./crypto";
+import { ensureFreshToken } from "./oauth";
+import { nodeFor, type ConnRow } from "./router";
+import { geminiUrl } from "./translate/openai-gemini";
+
+export type Exec = {
+  provider: string; // registry id, 'openai-compatible' or 'node:<prefix>'
+  format: WireFormat;
+  model: string;
+  url: string;
+  headers: Record<string, string>;
+  apiKey?: string; // gemini query key
+  connectionId: string;
+  label: string;
+  project?: string; // antigravity loadCodeAssist project
+  streamOnly?: boolean; // upstream only speaks SSE; aggregate for JSON clients
+};
+
+function dataOf(conn: ConnRow): Record<string, any> {
+  try {
+    return JSON.parse(conn.data);
+  } catch {
+    return {};
+  }
+}
+
+export async function buildExec(
+  conn: ConnRow,
+  target: { provider: string; model: string },
+  stream: boolean
+): Promise<Exec> {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: stream ? "text/event-stream" : "application/json",
+  };
+
+  if (target.provider.startsWith("node:")) {
+    const prefix = target.provider.slice(5);
+    const node = nodeFor(prefix);
+    if (!node) throw new Error(`Node “${prefix}” is missing or inactive.`);
+    const data = node.data ? (JSON.parse(node.data) as Record<string, any>) : {};
+    const key = data.apiKeyEnc ? decryptSecret(data.apiKeyEnc) : "";
+    const base = node.base_url.replace(/\/+$/, "");
+    if (node.type === "anthropic") {
+      headers["x-api-key"] = key;
+      headers["anthropic-version"] = "2023-06-01";
+      return { provider: target.provider, format: "anthropic", model: target.model, url: `${base}/v1/messages`, headers, connectionId: node.id, label: node.name };
+    }
+    headers.authorization = `Bearer ${key}`;
+    return { provider: target.provider, format: "openai", model: target.model, url: `${base}/chat/completions`, headers, connectionId: node.id, label: node.name };
+  }
+
+  if (target.provider === "openai-compatible") {
+    const data = dataOf(conn);
+    const key = data.apiKeyEnc ? decryptSecret(data.apiKeyEnc) : "";
+    const base = String(data.baseUrl ?? "").replace(/\/+$/, "");
+    if (!base) throw new Error("Connection is missing its base URL.");
+    headers.authorization = `Bearer ${key}`;
+    return { provider: "openai-compatible", format: "openai", model: target.model, url: `${base}/chat/completions`, headers, connectionId: conn.id, label: conn.name ?? "OpenAI-compatible" };
+  }
+
+  const def = getProvider(target.provider);
+  if (!def) throw new Error(`Unknown provider “${target.provider}”.`);
+  for (const [k, v] of Object.entries(def.headers ?? {})) headers[k] = v;
+
+  let token: string;
+  let customBase = "";
+  if (conn.auth_type === "oauth") {
+    token = await ensureFreshToken(conn);
+  } else {
+    const data = dataOf(conn);
+    if (!data.apiKeyEnc) throw new Error("Connection has no API key; re-create it.");
+    token = decryptSecret(data.apiKeyEnc);
+    customBase = String(data.baseUrl ?? "").replace(/\/+$/, "");
+  }
+  const base = customBase || def.baseUrl.replace(/\/+$/, "");
+
+  if (def.format === "codex") {
+    const data = dataOf(conn);
+    headers.authorization = `Bearer ${token}`;
+    if (data.account) headers["chatgpt-account-id"] = String(data.account);
+    headers["originator"] = "codex_cli_rs";
+    headers["openai-beta"] = "responses=experimental";
+    return {
+      provider: def.id,
+      format: "codex",
+      model: target.model,
+      url: `${base}/responses`,
+      headers,
+      connectionId: conn.id,
+      label: conn.name ?? def.label,
+      streamOnly: true,
+    };
+  }
+  if (def.format === "kiro") {
+    headers.authorization = `Bearer ${token}`;
+    return {
+      provider: def.id,
+      format: "kiro",
+      model: target.model,
+      url: `${base}/generateAssistantResponse`,
+      headers,
+      connectionId: conn.id,
+      label: conn.name ?? def.label,
+      streamOnly: true,
+    };
+  }
+  if (def.format === "antigravity") {
+    const data = dataOf(conn);
+    headers.authorization = `Bearer ${token}`;
+    return {
+      provider: def.id,
+      format: "antigravity",
+      model: target.model,
+      url: `${base}/v1internal:streamGenerateContent?alt=sse`,
+      headers,
+      connectionId: conn.id,
+      label: conn.name ?? def.label,
+      project: typeof data.project === "string" ? data.project : undefined,
+      streamOnly: true,
+    };
+  }
+  if (def.format === "anthropic") {
+    if (conn.auth_type === "oauth") headers.authorization = `Bearer ${token}`;
+    else headers["x-api-key"] = token;
+    return { provider: def.id, format: "anthropic", model: target.model, url: base, headers, connectionId: conn.id, label: conn.name ?? def.label };
+  }
+  if (def.format === "gemini") {
+    if (conn.auth_type === "oauth") {
+      headers.authorization = `Bearer ${token}`;
+      return { provider: def.id, format: "gemini", model: target.model, url: geminiUrl(base, target.model, stream), headers, connectionId: conn.id, label: conn.name ?? def.label };
+    }
+    return {
+      provider: def.id,
+      format: "gemini",
+      model: target.model,
+      url: geminiUrl(base, target.model, stream, token),
+      headers,
+      connectionId: conn.id,
+      label: conn.name ?? def.label,
+    };
+  }
+  headers.authorization = `Bearer ${token}`;
+  return { provider: def.id, format: "openai", model: target.model, url: `${base}/chat/completions`, headers, connectionId: conn.id, label: conn.name ?? def.label };
+}
+
+export async function callUpstream(exec: Exec, body: unknown, signal: AbortSignal): Promise<Response> {
+  return fetch(exec.url, {
+    method: "POST",
+    headers: exec.headers,
+    body: JSON.stringify(body),
+    signal,
+  });
+}

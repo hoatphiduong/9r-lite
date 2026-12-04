@@ -1,0 +1,13 @@
+node_modules/
+dist/
+data/
+.data/
+data-test/
+data-e2e/
+.env
+.env.*
+!.env.example
+*.log
+e2e/.auth/
+test-results/
+playwright-report/

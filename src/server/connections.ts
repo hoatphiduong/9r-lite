@@ -1,0 +1,396 @@
+// Provider connections: OpenAI-compatible endpoints (M0), registry providers
+// with API keys, plus probe/model-list helpers used by the dashboard.
+
+import { Hono } from "hono";
+import { db } from "./db";
+import { requireSession } from "./auth";
+import { decryptSecret, encryptSecret } from "./crypto";
+import { getProvider, isExecutable } from "./providers/registry";
+import { ensureFreshToken } from "./oauth";
+import type { ConnRow } from "./router";
+
+type ConnBody = {
+  provider?: unknown;
+  name?: unknown;
+  baseUrl?: unknown;
+  apiKey?: unknown;
+  apiKeys?: unknown;
+  priority?: unknown;
+  isActive?: unknown;
+};
+
+function readData(row: ConnRow): Record<string, any> {
+  try {
+    return JSON.parse(row.data);
+  } catch {
+    return {};
+  }
+}
+
+export function toConnItem(row: ConnRow) {
+  const data = readData(row);
+  const def = getProvider(row.provider);
+  return {
+    id: row.id,
+    provider: row.provider,
+    providerLabel: def?.label ?? (row.provider === "openai-compatible" ? "OpenAI-compatible" : row.provider),
+    authType: row.auth_type,
+    name: row.name,
+    baseUrl: data.baseUrl ?? def?.baseUrl ?? "",
+    account: data.account ?? row.email ?? null,
+    priority: row.priority,
+    isActive: !!row.is_active,
+    testStatus: row.test_status,
+    lastError: row.last_error,
+    rateLimitedUntil: row.rate_limited_until,
+    createdAt: row.created_at,
+  };
+}
+
+// Synced model lists live in connection_models; the list endpoint joins the
+// count so rows can show how many models the connection last pulled.
+type SyncedInfo = { count: number; fetchedAt: number };
+
+function syncedModelMap(): Map<string, SyncedInfo> {
+  const rows = db
+    .query("SELECT connection_id, data, fetched_at FROM connection_models")
+    .all() as { connection_id: string; data: string; fetched_at: number }[];
+  const map = new Map<string, SyncedInfo>();
+  for (const row of rows) {
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(row.data);
+    } catch {
+      parsed = null;
+    }
+    map.set(row.connection_id, { count: Array.isArray(parsed) ? parsed.length : 0, fetchedAt: row.fetched_at });
+  }
+  return map;
+}
+
+function validHttpUrl(raw: string): URL | null {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "http:" || url.protocol === "https:" ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+const PROBE_TIMEOUT = 8000;
+
+type ProbeResult = { ok: boolean; status: number; message?: string; models?: string[] };
+
+// Known model-list shapes: {data:[{id}]}, {models:[...]}, a bare array, and
+// MiniMax Code's {providers:[{providerId, config:{models:{<id>:{…}}}}]}.
+function parseModelList(json: any): string[] {
+  const list = Array.isArray(json) ? json : Array.isArray(json?.data) ? json.data : Array.isArray(json?.models) ? json.models : [];
+  const ids = list
+    .map((m: any) => (typeof m === "string" ? m : String(m?.id ?? m?.name ?? m?.model ?? "")))
+    .filter(Boolean);
+  const fromProviders = (Array.isArray(json?.providers) ? json.providers : [])
+    .filter((p: any) => p?.config?.models && typeof p.config.models === "object")
+    .flatMap((p: any) => Object.keys(p.config.models));
+  return [...new Set([...ids, ...fromProviders])];
+}
+
+async function probe(row: ConnRow): Promise<ProbeResult> {
+  const data = readData(row);
+  const baseUrl: string = (data.baseUrl ?? "").replace(/\/+$/, "");
+
+  const fetchJson = async (url: string, headers: Record<string, string>) => {
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(PROBE_TIMEOUT) });
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { res, json, text };
+  };
+
+  if (row.provider === "openai-compatible") {
+    const key = data.apiKeyEnc ? decryptSecret(data.apiKeyEnc) : "";
+    if (!validHttpUrl(baseUrl)) return { ok: false, status: 0, message: "Connection has no base URL." };
+    try {
+      const { res, json, text } = await fetchJson(`${baseUrl}/models`, { authorization: `Bearer ${key}` });
+      if (!res.ok) return { ok: false, status: res.status, message: (json?.error?.message ?? text).slice(0, 200) || `HTTP ${res.status}` };
+      const models = (json?.data ?? []).map((m: any) => String(m.id)).filter(Boolean);
+      return { ok: true, status: res.status, models };
+    } catch (e) {
+      return { ok: false, status: 0, message: e instanceof Error ? e.message : "Network error." };
+    }
+  }
+
+  const def = getProvider(row.provider);
+  if (!def) return { ok: false, status: 0, message: "Unknown provider." };
+  if (!isExecutable(def)) return { ok: false, status: 0, message: "This provider's request format is not wired yet (preview)." };
+  const base = baseUrl || def.baseUrl.replace(/\/+$/, "");
+
+  let authHeaders: Record<string, string> = {};
+  try {
+    if (row.auth_type === "oauth") {
+      authHeaders = { authorization: `Bearer ${await ensureFreshToken(row)}` };
+    } else {
+      const key = data.apiKeyEnc ? decryptSecret(data.apiKeyEnc) : "";
+      authHeaders = def.format === "anthropic" ? { "x-api-key": key } : { authorization: `Bearer ${key}` };
+    }
+  } catch (e) {
+    return { ok: false, status: 0, message: e instanceof Error ? e.message : "Could not read credentials." };
+  }
+
+  const headers: Record<string, string> = { accept: "application/json", ...(def.headers ?? {}), ...authHeaders };
+  // OAuth takes the Authorization header; API keys on anthropic use x-api-key.
+  if (row.auth_type === "oauth" && def.format === "anthropic") delete headers["x-api-key"];
+
+  try {
+    if (def.modelsUrl) {
+      const { res, json, text } = await fetchJson(def.modelsUrl, headers);
+      if (!res.ok) return { ok: false, status: res.status, message: (json?.error?.message ?? text).slice(0, 200) || `HTTP ${res.status}` };
+      return { ok: true, status: res.status, models: parseModelList(json) };
+    }
+    if (def.format === "openai") {
+      const { res, json, text } = await fetchJson(`${base}/models`, headers);
+      if (!res.ok) return { ok: false, status: res.status, message: (json?.error?.message ?? text).slice(0, 200) || `HTTP ${res.status}` };
+      const models = (json?.data ?? []).map((m: any) => String(m.id)).filter(Boolean);
+      return { ok: true, status: res.status, models };
+    }
+    if (def.format === "anthropic") {
+      const url = base.replace(/\/messages$/, "/models");
+      const { res, json, text } = await fetchJson(url, headers);
+      if (!res.ok) return { ok: false, status: res.status, message: (json?.error?.message ?? text).slice(0, 200) || `HTTP ${res.status}` };
+      const models = (json?.data ?? []).map((m: any) => String(m.id)).filter(Boolean);
+      return { ok: true, status: res.status, models };
+    }
+    // gemini: key goes in the query string for API keys, header for OAuth.
+    let url = base;
+    if (row.auth_type === "apikey") {
+      const key = data.apiKeyEnc ? decryptSecret(data.apiKeyEnc) : "";
+      url += `?key=${encodeURIComponent(key)}`;
+      delete headers.authorization;
+    }
+    const { res, json, text } = await fetchJson(url, headers);
+    if (!res.ok) return { ok: false, status: res.status, message: (json?.error?.message ?? text).slice(0, 200) || `HTTP ${res.status}` };
+    const models = (json?.models ?? [])
+      .map((m: any) => String(m.name ?? "").replace(/^models\//, ""))
+      .filter(Boolean);
+    return { ok: true, status: res.status, models };
+  } catch (e) {
+    return { ok: false, status: 0, message: e instanceof Error ? e.message : "Network error." };
+  }
+}
+
+const COLUMNS =
+  "id, provider, auth_type, name, email, priority, is_active, test_status, last_error, rate_limited_until, data, created_at";
+
+export const connectionsRoutes = new Hono();
+
+connectionsRoutes.use("*", requireSession);
+
+connectionsRoutes.get("/", (c) => {
+  const rows = db
+    .query(`SELECT ${COLUMNS} FROM provider_connections ORDER BY provider ASC, priority ASC, created_at ASC`)
+    .all() as ConnRow[];
+  const synced = syncedModelMap();
+  return c.json({
+    items: rows.map((row) => {
+      const info = synced.get(row.id);
+      return { ...toConnItem(row), syncedModels: info?.count ?? null, modelsSyncedAt: info?.fetchedAt ?? null };
+    }),
+  });
+});
+
+// Models combos may offer: only from active connections whose last test passed.
+// A test stores the live list it just verified, so this reflects tested state.
+connectionsRoutes.get("/available-models", (c) => {
+  const rows = db
+    .query(
+      `SELECT pc.id, pc.provider, pc.name, pc.email, cm.data
+       FROM provider_connections pc
+       JOIN connection_models cm ON cm.connection_id = pc.id
+       WHERE pc.is_active = 1 AND pc.test_status = 'ok' AND cm.error IS NULL
+       ORDER BY pc.provider ASC, pc.name ASC`
+    )
+    .all() as { id: string; provider: string; name: string | null; email: string | null; data: string }[];
+  const items = rows
+    .map((row) => {
+      let models: string[] = [];
+      try {
+        models = (JSON.parse(row.data ?? "[]") as { id?: unknown }[]).map((m) => String(m?.id ?? "")).filter(Boolean);
+      } catch {
+        models = [];
+      }
+      return {
+        connectionId: row.id,
+        connectionName: row.name ?? row.email ?? row.id,
+        provider: row.provider,
+        providerLabel: getProvider(row.provider)?.label ?? row.provider,
+        models,
+      };
+    })
+    .filter((item) => item.models.length > 0);
+  return c.json({ items });
+});
+
+connectionsRoutes.post("/", async (c) => {
+  let body: ConnBody;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_body" }, 400);
+  }
+
+  const providerId =
+    typeof body.provider === "string" && body.provider.trim() ? body.provider.trim() : "openai-compatible";
+
+  const single = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+  const listed = Array.isArray(body.apiKeys)
+    ? [
+        ...new Set(
+          body.apiKeys
+            .filter((k): k is string => typeof k === "string")
+            .map((k) => k.trim())
+            .filter(Boolean)
+        ),
+      ]
+    : [];
+  const apiKeys = listed.length ? listed : single ? [single] : [];
+  if (!apiKeys.length) {
+    return c.json({ error: "api_key_required", message: "At least one API key is required." }, 400);
+  }
+  if (apiKeys.length > 100) {
+    return c.json({ error: "too_many_keys", message: "Add at most 100 keys at a time." }, 400);
+  }
+
+  let defaultBase = "https://api.openai.com/v1";
+  let defaultName = "OpenAI-compatible";
+  if (providerId !== "openai-compatible") {
+    const def = getProvider(providerId);
+    if (!def) return c.json({ error: "invalid_provider", message: "Unknown provider." }, 400);
+    if (!def.auth.includes("apikey")) {
+      return c.json({ error: "oauth_required", message: `${def.label} connects with sign-in, not an API key.` }, 400);
+    }
+    defaultBase = def.baseUrl;
+    defaultName = def.label;
+  }
+
+  const rawBase = typeof body.baseUrl === "string" && body.baseUrl.trim() ? body.baseUrl.trim() : defaultBase;
+  if (!validHttpUrl(rawBase)) {
+    return c.json({ error: "invalid_base_url", message: "Base URL must be a valid http(s) URL." }, 400);
+  }
+  const baseName =
+    typeof body.name === "string" && body.name.trim()
+      ? body.name.trim().slice(0, 80)
+      : defaultName;
+
+  const now = Date.now();
+  const baseUrl = rawBase.replace(/\/+$/, "");
+  const items = apiKeys.map((key, i) => {
+    const id = crypto.randomUUID();
+    const name = apiKeys.length > 1 ? `${baseName} #${i + 1}` : baseName;
+    const data = JSON.stringify({ baseUrl, apiKeyEnc: encryptSecret(key) });
+    db.run(
+      `INSERT INTO provider_connections
+         (id, provider, auth_type, name, priority, is_active, test_status, data, created_at, updated_at)
+       VALUES (?, ?, 'apikey', ?, 100, 1, 'untested', ?, ?, ?)`,
+      [id, providerId, name, data, now, now]
+    );
+    return toConnItem(db.query(`SELECT ${COLUMNS} FROM provider_connections WHERE id = ?`).get(id) as ConnRow);
+  });
+
+  return c.json({ item: items[0], items }, 201);
+});
+
+connectionsRoutes.patch("/:id", async (c) => {
+  const id = c.req.param("id");
+  const row = db.query(`SELECT ${COLUMNS} FROM provider_connections WHERE id = ?`).get(id) as ConnRow | null;
+  if (!row) return c.json({ error: "not_found" }, 404);
+
+  let body: ConnBody;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_body" }, 400);
+  }
+
+  if (typeof body.name === "string" && body.name.trim()) {
+    db.run("UPDATE provider_connections SET name = ? WHERE id = ?", [body.name.trim().slice(0, 80), id]);
+  }
+  if (typeof body.priority === "number" && body.priority >= 1 && body.priority <= 9999) {
+    db.run("UPDATE provider_connections SET priority = ? WHERE id = ?", [Math.round(body.priority), id]);
+  }
+  if (typeof body.isActive === "boolean") {
+    db.run("UPDATE provider_connections SET is_active = ? WHERE id = ?", [body.isActive ? 1 : 0, id]);
+  }
+
+  const data = readData(row);
+  if (typeof body.baseUrl === "string" && row.auth_type === "apikey") {
+    const raw = body.baseUrl.trim();
+    if (!validHttpUrl(raw)) {
+      return c.json({ error: "invalid_base_url", message: "Base URL must be a valid http(s) URL." }, 400);
+    }
+    data.baseUrl = raw.replace(/\/+$/, "");
+  }
+  if (typeof body.apiKey === "string" && body.apiKey.trim() && row.auth_type === "apikey") {
+    data.apiKeyEnc = encryptSecret(body.apiKey.trim());
+  }
+  if (typeof body.baseUrl === "string" || (typeof body.apiKey === "string" && body.apiKey.trim())) {
+    db.run("UPDATE provider_connections SET data = ? WHERE id = ?", [JSON.stringify(data), id]);
+  }
+  db.run("UPDATE provider_connections SET updated_at = ? WHERE id = ?", [Date.now(), id]);
+
+  const updated = db.query(`SELECT ${COLUMNS} FROM provider_connections WHERE id = ?`).get(id) as ConnRow;
+  return c.json({ item: toConnItem(updated) });
+});
+
+connectionsRoutes.post("/:id/test", async (c) => {
+  const id = c.req.param("id");
+  const row = db.query(`SELECT ${COLUMNS} FROM provider_connections WHERE id = ?`).get(id) as ConnRow | null;
+  if (!row) return c.json({ error: "not_found" }, 404);
+  const result = await probe(row);
+  db.run(
+    "UPDATE provider_connections SET test_status = ?, last_error = ?, updated_at = ? WHERE id = ?",
+    [result.ok ? "ok" : "failed", result.ok ? null : result.message?.slice(0, 300) ?? "Probe failed.", Date.now(), id]
+  );
+  // A passing probe already fetched the live model list; store it so combos
+  // can offer exactly the models this test just vouched for.
+  if (result.ok && Array.isArray(result.models)) {
+    const items = result.models.map((m) => ({ id: m }));
+    db.run(
+      `INSERT INTO connection_models (connection_id, provider, data, fetched_at, error) VALUES (?, ?, ?, ?, NULL)
+       ON CONFLICT(connection_id) DO UPDATE SET provider = excluded.provider, data = excluded.data, fetched_at = excluded.fetched_at, error = NULL`,
+      [row.id, row.provider, JSON.stringify(items), Date.now()]
+    );
+  }
+  return c.json(result, result.ok ? 200 : 502);
+});
+
+connectionsRoutes.get("/:id/models", async (c) => {
+  const id = c.req.param("id");
+  const row = db.query(`SELECT ${COLUMNS} FROM provider_connections WHERE id = ?`).get(id) as ConnRow | null;
+  if (!row) return c.json({ error: "not_found" }, 404);
+  const result = await probe(row);
+  const def = getProvider(row.provider);
+  if (!result.ok) {
+    db.run(
+      `INSERT INTO connection_models (connection_id, provider, data, fetched_at, error) VALUES (?, ?, '[]', ?, ?)
+       ON CONFLICT(connection_id) DO UPDATE SET provider = excluded.provider, fetched_at = excluded.fetched_at, error = excluded.error`,
+      [row.id, row.provider, Date.now(), result.message?.slice(0, 300) ?? "Model sync failed."]
+    );
+    return c.json({ error: "probe_failed", message: result.message }, 502);
+  }
+  const now = Date.now();
+  const items = (result.models ?? []).map((m) => ({ id: m }));
+  db.run(
+    `INSERT INTO connection_models (connection_id, provider, data, fetched_at, error) VALUES (?, ?, ?, ?, NULL)
+     ON CONFLICT(connection_id) DO UPDATE SET provider = excluded.provider, data = excluded.data, fetched_at = excluded.fetched_at, error = NULL`,
+    [row.id, row.provider, JSON.stringify(items), now]
+  );
+  return c.json({ items, catalog: def?.models ?? [], syncedAt: now });
+});
+
+connectionsRoutes.delete("/:id", (c) => {
+  db.run("DELETE FROM provider_connections WHERE id = ?", [c.req.param("id")]);
+  return c.json({ ok: true });
+});

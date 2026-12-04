@@ -1,0 +1,1414 @@
+// M0 end-to-end: login → connection → key → routed chat (JSON + SSE) → usage rows.
+// Requires the server (port 20128) and mock upstream (port 20129) running.
+import { Database } from "bun:sqlite";
+import { join, resolve } from "node:path";
+
+const BASE = process.env.BASE || "http://localhost:20128";
+const PASSWORD = process.env.INITIAL_PASSWORD || "9r-demo-password";
+const DATA_DIR = resolve(process.env.DATA_DIR || "./data");
+
+let failures = 0;
+function check(name: string, ok: boolean, detail?: unknown) {
+  if (ok) console.log(`  ok   ${name}`);
+  else {
+    failures++;
+    console.error(`  FAIL ${name}`, detail ?? "");
+  }
+}
+
+async function json<T = any>(path: string, init: RequestInit & { cookie?: string } = {}) {
+  const headers = new Headers(init.headers);
+  headers.set("content-type", "application/json");
+  if (init.cookie) headers.set("cookie", init.cookie);
+  const res = await fetch(`${BASE}${path}`, { ...init, headers });
+  const text = await res.text();
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  return { status: res.status, data, headers: res.headers };
+}
+
+const health = await json("/api/health");
+check("health responds", health.status === 200 && health.data?.ok === true, health.data);
+
+const wrong = await json("/api/auth/login", {
+  method: "POST",
+  body: JSON.stringify({ password: "definitely-wrong" }),
+});
+check("wrong password rejected", wrong.status === 401, wrong.status);
+
+const login = await json("/api/auth/login", {
+  method: "POST",
+  body: JSON.stringify({ password: PASSWORD }),
+});
+check("login accepted", login.status === 200, login.data);
+const cookie = login.headers
+  .getSetCookie()
+  .map((c) => c.split(";")[0])
+  .join("; ");
+check("session cookie issued", cookie.includes("9r_session="), cookie);
+
+const status = await json("/api/auth/status", { cookie });
+check("status shows authenticated", status.data?.authenticated === true, status.data);
+
+// ---------------------------------------------------------------- M3: default keys
+let defaultKey = "";
+{
+  const defaults = await json("/api/keys/defaults", { cookie });
+  const item = defaults.data?.items?.[0];
+  defaultKey = typeof item?.key === "string" ? item.key : "";
+  check(
+    "default key auto-created on first run",
+    defaults.status === 200 && (defaults.data?.items ?? []).length >= 1 && defaultKey.startsWith("sk-9r-") && item?.name === "Default",
+    defaults.data
+  );
+  const list = await json("/api/keys", { cookie });
+  check(
+    "default key flagged in the key list",
+    (list.data?.items ?? []).some((k: any) => k.isDefault === true),
+    list.data?.items
+  );
+  const noSession = await fetch(`${BASE}/api/keys/defaults`);
+  check("default key reveal needs a session", noSession.status === 401, noSession.status);
+}
+
+// clean any leftovers from a previous run
+const existing = await json("/api/connections", { cookie });
+for (const conn of existing.data?.items ?? []) {
+  if (
+    conn.name === "E2E mock upstream" ||
+    conn.name === "E2E anthropic" ||
+    conn.name === "E2E sticky B" ||
+    conn.name === "E2E pinned B" ||
+    ["claude", "codex", "kiro", "antigravity"].includes(conn.provider)
+  ) {
+    await json(`/api/connections/${conn.id}`, { method: "DELETE", cookie });
+  }
+}
+const existingKeys = await json("/api/keys", { cookie });
+for (const key of existingKeys.data?.items ?? []) {
+  if (key.name === "E2E key" || key.name === "E2E restricted") {
+    await json(`/api/keys/${key.id}`, { method: "DELETE", cookie });
+  }
+}
+const existingNodes = await json("/api/nodes", { cookie });
+for (const node of existingNodes.data?.items ?? []) {
+  if (node.prefix === "e2enode" || node.prefix === "e2efail") {
+    await json(`/api/nodes/${node.id}`, { method: "DELETE", cookie });
+  }
+}
+const existingCombos = await json("/api/combos", { cookie });
+for (const combo of existingCombos.data?.items ?? []) {
+  if (combo.name === "e2e-combo" || combo.name === "e2e-pinned-combo") {
+    await json(`/api/combos/${combo.id}`, { method: "DELETE", cookie });
+  }
+}
+await json("/api/aliases/e2e-alias", { method: "DELETE", cookie });
+
+const conn = await json("/api/connections", {
+  method: "POST",
+  cookie,
+  body: JSON.stringify({
+    name: "E2E mock upstream",
+    baseUrl: "http://localhost:20129/v1",
+    apiKey: "test-key",
+  }),
+});
+check("connection created", conn.status === 201, conn.data);
+
+const key = await json("/api/keys", {
+  method: "POST",
+  cookie,
+  body: JSON.stringify({ name: "E2E key" }),
+});
+check("key created", key.status === 201 && String(key.data?.key).startsWith("sk-9r-"), key.status);
+const plaintextKey = key.data?.key as string;
+
+const noAuth = await fetch(`${BASE}/v1/chat/completions`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ model: "mock-1", messages: [{ role: "user", content: "ping" }] }),
+});
+check("missing key rejected", noAuth.status === 401, noAuth.status);
+
+const chatBody = { model: "mock-1", messages: [{ role: "user", content: "ping" }] };
+const chat = await json("/v1/chat/completions", {
+  method: "POST",
+  headers: { authorization: `Bearer ${plaintextKey}` },
+  body: JSON.stringify(chatBody),
+});
+check("chat JSON routed", chat.status === 200 && chat.data?.choices?.[0]?.message?.content === "pong", chat.data);
+
+const streamRes = await fetch(`${BASE}/v1/chat/completions`, {
+  method: "POST",
+  headers: {
+    "content-type": "application/json",
+    authorization: `Bearer ${plaintextKey}`,
+  },
+  body: JSON.stringify({ ...chatBody, stream: true }),
+});
+const streamText = await streamRes.text();
+check("chat SSE routed", streamRes.status === 200 && streamText.includes("[DONE]"), streamRes.status);
+check("SSE carried content", streamText.includes("pong"), streamText.slice(0, 200));
+
+await Bun.sleep(400);
+
+const db = new Database(join(DATA_DIR, "9r-lite.sqlite"), { readonly: true });
+const rows = db
+  .query(
+    "SELECT status, prompt_tokens, completion_tokens, connection_id, api_key_id, endpoint FROM usage_history ORDER BY id DESC LIMIT 2"
+  )
+  .all() as any[];
+check("two usage rows recorded", rows.length === 2, rows.length);
+check(
+  "usage rows ok with tokens",
+  rows.every((r) => r.status === "ok" && r.prompt_tokens === 7 && r.completion_tokens === 2),
+  rows
+);
+check(
+  "usage rows linked to key and connection",
+  rows.every((r) => !!r.api_key_id && !!r.connection_id && r.endpoint === "/v1/chat/completions"),
+  rows
+);
+
+// abort mid-stream: the row is marked aborted and the gateway keeps serving
+const ac = new AbortController();
+const abortRes = await fetch(`${BASE}/v1/chat/completions`, {
+  method: "POST",
+  headers: {
+    "content-type": "application/json",
+    authorization: `Bearer ${plaintextKey}`,
+  },
+  body: JSON.stringify({ ...chatBody, stream: true, messages: [{ role: "user", content: "slow stream" }] }),
+  signal: ac.signal,
+});
+const abortReader = abortRes.body!.getReader();
+await abortReader.read();
+ac.abort();
+await Bun.sleep(500);
+const abortedRow = db
+  .query("SELECT status FROM usage_history ORDER BY id DESC LIMIT 1")
+  .get() as any;
+check("aborted stream recorded", abortedRow?.status === "aborted", abortedRow);
+
+{
+  const viaDefault = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${defaultKey}` },
+    body: JSON.stringify(chatBody),
+  });
+  check(
+    "default key routes a chat out of the box",
+    viaDefault.status === 200 && viaDefault.data?.choices?.[0]?.message?.content === "pong",
+    viaDefault.data
+  );
+}
+
+// ---------------------------------------------------------------- M1: Claude surface
+{
+  const msg = await json("/v1/messages", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "mock-1", max_tokens: 64, messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "claude surface JSON",
+    msg.status === 200 && msg.data?.type === "message" && msg.data?.content?.[0]?.text === "pong",
+    msg.data
+  );
+  check(
+    "claude surface usage",
+    msg.data?.usage?.input_tokens === 7 && msg.data?.usage?.output_tokens === 2,
+    msg.data?.usage
+  );
+
+  const msgStream = await fetch(`${BASE}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "mock-1", max_tokens: 64, stream: true, messages: [{ role: "user", content: "ping" }] }),
+  });
+  const msgStreamText = await msgStream.text();
+  check(
+    "claude surface SSE sequence",
+    msgStream.status === 200 &&
+      msgStreamText.includes("message_start") &&
+      msgStreamText.includes("content_block_delta") &&
+      msgStreamText.includes("message_stop") &&
+      msgStreamText.includes("pong"),
+    msgStreamText.slice(0, 300)
+  );
+
+  const xkey = await json("/v1/messages", {
+    method: "POST",
+    headers: { "x-api-key": plaintextKey },
+    body: JSON.stringify({ model: "mock-1", max_tokens: 64, messages: [{ role: "user", content: "ping" }] }),
+  });
+  check("claude surface accepts x-api-key", xkey.status === 200 && xkey.data?.content?.[0]?.text === "pong", xkey.status);
+
+  const count = await json("/v1/messages/count_tokens", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ messages: [{ role: "user", content: "count these tokens please" }] }),
+  });
+  check("count_tokens estimates", count.status === 200 && count.data?.input_tokens > 0, count.data);
+}
+
+// ---------------------------------------------------------------- M1: anthropic upstream
+const anth = await json("/api/connections", {
+  method: "POST",
+  cookie,
+  body: JSON.stringify({
+    provider: "anthropic",
+    name: "E2E anthropic",
+    baseUrl: "http://localhost:20129/v1/messages",
+    apiKey: "test-key",
+  }),
+});
+check("anthropic connection created", anth.status === 201, anth.data);
+
+{
+  const routed = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "anthropic/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "openai client → anthropic upstream",
+    routed.status === 200 && routed.data?.choices?.[0]?.message?.content === "pong-claude",
+    routed.data
+  );
+
+  const routedStream = await fetch(`${BASE}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({
+      model: "anthropic/claude-sonnet-5-5",
+      max_tokens: 64,
+      stream: true,
+      messages: [{ role: "user", content: "ping" }],
+    }),
+  });
+  const routedStreamText = await routedStream.text();
+  check(
+    "claude client → anthropic upstream SSE",
+    routedStream.status === 200 && routedStreamText.includes("pong-claude") && routedStreamText.includes("message_stop"),
+    routedStreamText.slice(0, 300)
+  );
+}
+
+// ---------------------------------------------------------------- M1: alias + combo fallback
+let comboId = "";
+let failNodeId = "";
+{
+  const put = await json("/api/aliases/e2e-alias", {
+    method: "PUT",
+    cookie,
+    body: JSON.stringify({ target: "openai-compatible/mock-1" }),
+  });
+  check("alias saved", put.status === 200 && put.data?.item?.target === "openai-compatible/mock-1", put.data);
+
+  const viaAlias = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "e2e-alias", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check("alias routes to target", viaAlias.status === 200 && viaAlias.data?.choices?.[0]?.message?.content === "pong", viaAlias.data);
+
+  const failNode = await json("/api/nodes", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ type: "openai", name: "E2E fail node", prefix: "e2efail", baseUrl: "http://localhost:20129/v1", apiKey: "bad-key" }),
+  });
+  check("failing node created", failNode.status === 201, failNode.data);
+  failNodeId = failNode.data?.item?.id ?? "";
+
+  const combo = await json("/api/combos", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "e2e-combo", strategy: "fallback", models: ["e2efail/mock-1", "openai-compatible/mock-1"] }),
+  });
+  check("combo created", combo.status === 201, combo.data);
+  comboId = combo.data?.item?.id ?? "";
+
+  const viaCombo = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "e2e-combo", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check("combo falls through to a working model", viaCombo.status === 200 && viaCombo.data?.choices?.[0]?.message?.content === "pong", viaCombo.data);
+
+  const pinnedConnection = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "E2E pinned B", baseUrl: "http://localhost:20129/v1", apiKey: "test-key" }),
+  });
+  const pinnedConnectionId = pinnedConnection.data?.item?.id as string;
+  const pinnedCombo = await json("/api/combos", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({
+      name: "e2e-pinned-combo",
+      strategy: "fallback",
+      models: ["openai-compatible/mock-1"],
+      modelConnections: [pinnedConnectionId],
+    }),
+  });
+  check("pinned combo stores valid model ref and connection", pinnedCombo.status === 201 && pinnedCombo.data?.item?.models?.[0] === "openai-compatible/mock-1" && pinnedCombo.data?.item?.modelConnections?.[0] === pinnedConnectionId, pinnedCombo.data);
+  const pinnedRequest = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "e2e-pinned-combo", messages: [{ role: "user", content: "ping" }] }),
+  });
+  const pinnedUsage = db.query("SELECT connection_id FROM usage_history WHERE model = 'mock-1' ORDER BY id DESC LIMIT 1").get() as { connection_id: string } | null;
+  check("pinned combo uses only its selected connection", pinnedRequest.status === 200 && pinnedUsage?.connection_id === pinnedConnectionId, { status: pinnedRequest.status, pinnedUsage, pinnedConnectionId });
+  await json(`/api/combos/${pinnedCombo.data?.item?.id}`, { method: "DELETE", cookie });
+  await json(`/api/connections/${pinnedConnectionId}`, { method: "DELETE", cookie });
+
+  const models = await json("/v1/models", { headers: { authorization: `Bearer ${plaintextKey}` } });
+  const ids = (models.data?.data ?? []).map((m: any) => m.id);
+  check("models lists alias + combo", ids.includes("e2e-alias") && ids.includes("e2e-combo"), ids);
+}
+
+// ---------------------------------------------------------------- M1b: request-scoped 4xx fallback
+let offComboId = "";
+{
+  const combo = await json("/api/combos", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({
+      name: "e2e-off-combo",
+      strategy: "fallback",
+      models: ["openai-compatible/mock-off", "openai-compatible/mock-1"],
+    }),
+  });
+  check("off combo created", combo.status === 201, combo.data);
+  offComboId = combo.data?.item?.id ?? "";
+
+  const viaCombo = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "e2e-off-combo", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "combo rotates past a request-scoped 400",
+    viaCombo.status === 200 && viaCombo.data?.choices?.[0]?.message?.content === "pong",
+    viaCombo.data
+  );
+
+  const direct = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "openai-compatible/mock-off", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "request-scoped 400 reaches the client with the upstream message",
+    direct.status === 400 && String(direct.data?.error?.message ?? "").includes("turned off"),
+    direct.data
+  );
+
+  const conns = await json("/api/connections", { cookie });
+  const mainConn = (conns.data?.items ?? []).find((c: any) => c.name === "E2E mock upstream");
+  check(
+    "request-scoped 400 does not cool the connection",
+    !!mainConn && !mainConn.rateLimitedUntil,
+    mainConn
+  );
+}
+
+// ---------------------------------------------------------------- M2: codex OAuth (code flow + forced refresh)
+let codexChats = 0;
+{
+  const providers = await json("/api/providers", { cookie });
+  const byId = new Map<string, any>((providers.data?.items ?? []).map((p: any) => [p.id, p] as [string, any]));
+  check(
+    "codex/kiro/antigravity executable with oauth",
+    ["codex", "kiro", "antigravity"].every(
+      (id) => byId.get(id)?.executable === true && byId.get(id)?.oauth?.available === true
+    ),
+    ["codex", "kiro", "antigravity"].map((id) => byId.get(id))
+  );
+
+  const start = await json("/api/oauth/codex/start", { method: "POST", cookie });
+  check("codex oauth start issues authorize url", start.status === 200 && typeof start.data?.url === "string", start.data);
+  const authorize = await fetch(start.data.url, { redirect: "manual" });
+  const redirectTo = authorize.headers.get("location") ?? "";
+  check(
+    "mock authorize redirects to the app callback",
+    authorize.status === 302 && redirectTo.startsWith("http://127.0.0.1:20243/api/oauth/codex/callback"),
+    { status: authorize.status, redirectTo }
+  );
+  const callback = await fetch(redirectTo, { redirect: "manual" });
+  check(
+    "codex callback completes",
+    callback.status === 302 && (callback.headers.get("location") ?? "").includes("oauth=ok"),
+    { status: callback.status, location: callback.headers.get("location") }
+  );
+  const oauthStatusRes = await json(`/api/oauth/codex/status?state=${encodeURIComponent(start.data.state)}`, { cookie });
+  check("codex oauth status ok", oauthStatusRes.data?.status === "ok", oauthStatusRes.data);
+
+  // expires_in was 300s, so the executor had to refresh before the first call;
+  // the mock only accepts the refreshed bearer.
+  const chat = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({
+      model: "codex/gpt-6.2-sol",
+      messages: [
+        { role: "system", content: "Be brief." },
+        { role: "user", content: "ping" },
+      ],
+    }),
+  });
+  check("codex chat JSON aggregated", chat.status === 200 && chat.data?.choices?.[0]?.message?.content === "pong-codex", chat.data);
+  check(
+    "codex usage carried",
+    chat.data?.usage?.prompt_tokens === 7 && chat.data?.usage?.completion_tokens === 2 && chat.data?.usage?.prompt_tokens_details?.cached_tokens === 1,
+    chat.data?.usage
+  );
+  if (chat.status === 200) codexChats++;
+
+  const streamRes = await fetch(`${BASE}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({
+      model: "codex/gpt-6.2-sol",
+      stream: true,
+      messages: [
+        { role: "system", content: "Be brief." },
+        { role: "user", content: "ping" },
+      ],
+    }),
+  });
+  const streamText = await streamRes.text();
+  check(
+    "codex SSE stream",
+    streamRes.status === 200 && streamText.includes("pong-") && streamText.includes("codex") && streamText.includes("[DONE]"),
+    streamText.slice(0, 300)
+  );
+  if (streamRes.status === 200) codexChats++;
+
+  const claudeSurface = await json("/v1/messages", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({
+      model: "codex/gpt-6.2-sol",
+      max_tokens: 64,
+      system: "Be brief.",
+      messages: [{ role: "user", content: "ping" }],
+    }),
+  });
+  check(
+    "claude client → codex upstream",
+    claudeSurface.status === 200 && claudeSurface.data?.content?.[0]?.text === "pong-codex",
+    claudeSurface.data
+  );
+  if (claudeSurface.status === 200) codexChats++;
+}
+
+// ---------------------------------------------------------------- M2: kiro device flow
+{
+  const device = await json("/api/oauth/kiro/start", { method: "POST", cookie });
+  check(
+    "kiro device start",
+    device.status === 200 && device.data?.flow === "device" && typeof device.data?.deviceCode === "string",
+    device.data
+  );
+  const poll = await json("/api/oauth/kiro/poll", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ deviceCode: device.data.deviceCode }),
+  });
+  check("kiro device poll connects", poll.data?.status === "ok" && typeof poll.data?.connectionId === "string", poll.data);
+
+  const chat = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({
+      model: "kiro/claude-opus-5-5",
+      messages: [
+        { role: "system", content: "Be brief." },
+        { role: "user", content: "ping" },
+      ],
+    }),
+  });
+  check("kiro chat JSON aggregated", chat.status === 200 && chat.data?.choices?.[0]?.message?.content === "pong-kiro", chat.data);
+  check("kiro usage carried", chat.data?.usage?.prompt_tokens === 5 && chat.data?.usage?.completion_tokens === 2, chat.data?.usage);
+}
+
+// ---------------------------------------------------------------- M4: minimax code device flow (PKCE, user-code polls)
+{
+  const providers = await json("/api/providers", { cookie });
+  const mm = (providers.data?.items ?? []).find((p: any) => p.id === "minimax-code-global");
+  check(
+    "minimax code executable with device oauth",
+    mm?.executable === true && mm?.oauth?.kind === "device" && mm?.oauth?.available === true,
+    mm
+  );
+
+  const device = await json("/api/oauth/minimax-code-global/start", { method: "POST", cookie });
+  check(
+    "minimax device start polls by user code",
+    device.status === 200 &&
+      device.data?.flow === "device" &&
+      device.data?.userCode === "MM-CODE-1" &&
+      device.data?.deviceCode === "MM-CODE-1",
+    device.data
+  );
+
+  const pendingPoll = await json("/api/oauth/minimax-code-global/poll", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ deviceCode: device.data.deviceCode }),
+  });
+  check("minimax poll reports pending envelope", pendingPoll.status === 200 && pendingPoll.data?.status === "pending", pendingPoll.data);
+
+  const poll = await json("/api/oauth/minimax-code-global/poll", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ deviceCode: device.data.deviceCode }),
+  });
+  check("minimax poll connects", poll.data?.status === "ok" && typeof poll.data?.connectionId === "string", poll.data);
+
+  // expires_in was 300s: the first request must refresh with scope+audience;
+  // the mock spends refresh-mm-1 and only accepts the rotated bearer.
+  const chat = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({
+      model: "minimax-code-global/MiniMax-M3",
+      messages: [
+        { role: "system", content: "Be brief." },
+        { role: "user", content: "ping" },
+      ],
+    }),
+  });
+  check("minimax chat JSON aggregated", chat.status === 200 && chat.data?.choices?.[0]?.message?.content === "pong-minimax", chat.data);
+  check(
+    "minimax usage carried",
+    chat.data?.usage?.prompt_tokens === 7 && chat.data?.usage?.completion_tokens === 2,
+    chat.data?.usage
+  );
+
+  const streamRes = await fetch(`${BASE}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({
+      model: "minimax-code-global/MiniMax-M3",
+      stream: true,
+      messages: [
+        { role: "system", content: "Be brief." },
+        { role: "user", content: "ping" },
+      ],
+    }),
+  });
+  const streamText = await streamRes.text();
+  check(
+    "minimax SSE stream",
+    streamRes.status === 200 && streamText.includes("pong-minimax") && streamText.includes("[DONE]"),
+    streamText.slice(0, 300)
+  );
+
+  const claudeSurface = await json("/v1/messages", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({
+      model: "minimax-code-global/MiniMax-M3",
+      max_tokens: 64,
+      system: "Be brief.",
+      messages: [{ role: "user", content: "ping" }],
+    }),
+  });
+  check(
+    "claude client → minimax upstream",
+    claudeSurface.status === 200 && claudeSurface.data?.content?.[0]?.text === "pong-minimax",
+    claudeSurface.data
+  );
+
+  const modelsSync = await json(`/api/connections/${poll.data.connectionId}/models`, { cookie });
+  const synced = (modelsSync.data?.items ?? []).map((m: any) => m.id);
+  check(
+    "minimax model sync reads providers shape",
+    modelsSync.status === 200 && synced.includes("MiniMax-M3") && synced.includes("MiniMax-M2.7"),
+    synced
+  );
+
+  // Quota: signed account API (identity, membership, plan windows, credits
+  // ledger). The mock verifies yy and x-signature on every call.
+  const quotaRefresh = await json("/api/usage/quota/refresh", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ id: poll.data.connectionId }),
+  });
+  check(
+    "minimax quota refresh reads the account API",
+    quotaRefresh.status === 200 && quotaRefresh.data?.synced === 1 && quotaRefresh.data?.failed === 0,
+    quotaRefresh.data
+  );
+
+  const quotaList = await json("/api/usage/quota", { cookie });
+  const mmQuota = (quotaList.data?.items ?? []).find((i: any) => i.id === poll.data.connectionId);
+  const mmWindows = (mmQuota?.providerQuota?.windows ?? []).map((w: any) => w.label);
+  check(
+    "minimax quota windows: plan + credits",
+    mmQuota?.quotaSupported === true &&
+      mmQuota?.providerQuota?.error === null &&
+      mmWindows.includes("5 hours") &&
+      mmWindows.includes("7 days") &&
+      mmWindows.includes("Credits"),
+    mmQuota?.providerQuota
+  );
+  check(
+    "minimax quota plan label",
+    String(mmQuota?.providerQuota?.plan ?? "").includes("Token Plan Max") &&
+      String(mmQuota?.providerQuota?.plan ?? "").includes("12.5"),
+    mmQuota?.providerQuota?.plan
+  );
+  const creditsWin = (mmQuota?.providerQuota?.windows ?? []).find((w: any) => w.id === "credits");
+  check(
+    "minimax credits window shows burn and expiry",
+    Math.round(creditsWin?.usedPercent ?? -1) === 25 && creditsWin?.resetsAt > Date.now(),
+    creditsWin
+  );
+
+  // Daily check-in: panel read, claim, second run sees today already done.
+  const claim = await json("/api/usage/checkin", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ id: poll.data.connectionId }),
+  });
+  check(
+    "minimax daily check-in claims",
+    claim.status === 200 && claim.data?.outcome === "claimed" && claim.data?.credit === 5 && claim.data?.streak === 4,
+    claim.data
+  );
+  const claimAgain = await json("/api/usage/checkin", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ id: poll.data.connectionId }),
+  });
+  check(
+    "minimax check-in is idempotent",
+    claimAgain.status === 200 && claimAgain.data?.outcome === "done" && claimAgain.data?.streak === 4,
+    claimAgain.data
+  );
+  const afterCheckin = await json("/api/usage/quota", { cookie });
+  const mmAfter = (afterCheckin.data?.items ?? []).find((i: any) => i.id === poll.data.connectionId);
+  check(
+    "minimax check-in state persisted",
+    mmAfter?.checkin?.outcome === "done" && mmAfter?.checkin?.streak === 4 && mmAfter?.checkin?.nextAt > Date.now(),
+    mmAfter?.checkin
+  );
+  const checkinUnknown = await json("/api/usage/checkin", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ id: "no-such-connection" }),
+  });
+  check("check-in rejects unknown connection", checkinUnknown.status === 404, checkinUnknown.data);
+}
+
+// ---------------------------------------------------------------- M2: antigravity (project via loadCodeAssist)
+{
+  const start = await json("/api/oauth/antigravity/start", { method: "POST", cookie });
+  check("antigravity oauth start", start.status === 200 && typeof start.data?.url === "string", start.data);
+  const authorize = await fetch(start.data.url, { redirect: "manual" });
+  const redirectTo = authorize.headers.get("location") ?? "";
+  const callback = await fetch(redirectTo, { redirect: "manual" });
+  check(
+    "antigravity callback completes",
+    callback.status === 302 && (callback.headers.get("location") ?? "").includes("oauth=ok"),
+    { status: callback.status, location: callback.headers.get("location") }
+  );
+
+  const agConn = db
+    .query("SELECT data FROM provider_connections WHERE provider = 'antigravity' LIMIT 1")
+    .get() as { data: string } | null;
+  check("antigravity project stored", !!agConn && JSON.parse(agConn.data).project === "mock-project", agConn && JSON.parse(agConn.data));
+
+  const chat = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "antigravity/gemini-4-hydrogen", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "antigravity chat JSON aggregated",
+    chat.status === 200 && chat.data?.choices?.[0]?.message?.content === "pong-antigravity",
+    chat.data
+  );
+  check(
+    "antigravity usage carried",
+    chat.data?.usage?.prompt_tokens === 6 && chat.data?.usage?.completion_tokens === 2 && chat.data?.usage?.prompt_tokens_details?.cached_tokens === 1,
+    chat.data?.usage
+  );
+}
+
+// ---------------------------------------------------------------- M2: usage routing graph data
+{
+  await Bun.sleep(300);
+  const summary = await json("/api/usage/summary?range=24h", { cookie });
+  const routes = summary.data?.routes;
+  const codexRoute = (routes?.connections ?? []).find((r: any) => r.provider === "codex");
+  check(
+    "routing graph lists per-connection traffic",
+    !!codexRoute && codexRoute.requests === codexChats && codexRoute.errors === 0,
+    { expected: codexChats, codexRoute, connections: routes?.connections?.length }
+  );
+  check(
+    "routing graph total matches totals",
+    routes?.totalRequests === summary.data?.totals?.requests,
+    { routes: routes?.totalRequests, totals: summary.data?.totals?.requests }
+  );
+}
+
+// ---------------------------------------------------------------- M3: sticky account rotation
+{
+  const limit = await json("/api/settings", {
+    method: "PATCH",
+    cookie,
+    body: JSON.stringify({ stickyLimit: 2, evenUsage: false }),
+  });
+  check("sticky limit saved", limit.data?.stickyLimit === 2 && limit.data?.evenUsage === false, limit.data);
+
+  const second = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "E2E sticky B", baseUrl: "http://localhost:20129/v1", apiKey: "test-key" }),
+  });
+  const secondId = second.data?.item?.id ?? "";
+  check("second openai-compatible connection added", second.status === 201 && !!secondId, second.data);
+
+  const before = db.query("SELECT COALESCE(MAX(id), 0) AS maxId FROM usage_history").get() as { maxId: number };
+  let stickyChatsOk = true;
+  for (let i = 0; i < 3; i++) {
+    const r = await json("/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${plaintextKey}` },
+      body: JSON.stringify({ model: "openai-compatible/mock-1", messages: [{ role: "user", content: "ping" }] }),
+    });
+    if (r.status !== 200) stickyChatsOk = false;
+  }
+  check("sticky test chats routed", stickyChatsOk);
+
+  await Bun.sleep(200);
+  const served = db
+    .query("SELECT connection_id FROM usage_history WHERE id > ? ORDER BY id ASC")
+    .all(before.maxId) as { connection_id: string | null }[];
+  const stickyRow = db
+    .query("SELECT connection_id, hits FROM sticky_state WHERE provider = 'openai-compatible' AND model = 'mock-1'")
+    .get() as any;
+  check(
+    "sticky serves two requests on one account then rotates",
+    served.length === 3 &&
+      served[0].connection_id === served[1].connection_id &&
+      served[2].connection_id === secondId,
+    served
+  );
+  check("sticky state tracks the current account", stickyRow?.connection_id === secondId, stickyRow);
+
+  await json("/api/settings", { method: "PATCH", cookie, body: JSON.stringify({ stickyLimit: 3, evenUsage: true }) });
+  await json(`/api/connections/${secondId}`, { method: "DELETE", cookie });
+}
+
+// ---------------------------------------------------------------- M1: key allowlist
+let restrictedKeyId = "";
+{
+  const restricted = await json("/api/keys", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "E2E restricted", accessRestricted: true, accessAllow: ["other-model"] }),
+  });
+  check(
+    "restricted key created",
+    restricted.status === 201 && restricted.data?.item?.accessRestricted === true,
+    restricted.data?.item
+  );
+  restrictedKeyId = restricted.data?.item?.id ?? "";
+  const rk = restricted.data?.key as string;
+
+  const denied = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${rk}` },
+    body: JSON.stringify({ model: "mock-1", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "allowlist blocks other models",
+    denied.status === 403 && denied.data?.error?.code === "model_not_allowed",
+    denied.data
+  );
+
+  const filtered = await json("/v1/models", { headers: { authorization: `Bearer ${rk}` } });
+  check("models filtered by allowlist", Array.isArray(filtered.data?.data) && filtered.data.data.length === 0, filtered.data);
+
+  await json(`/api/keys/${restrictedKeyId}`, {
+    method: "PATCH",
+    cookie,
+    body: JSON.stringify({ accessAllow: ["openai-compatible/mock-1"] }),
+  });
+  const allowed = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${rk}` },
+    body: JSON.stringify({ model: "openai-compatible/mock-1", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check("allowlist patch opens the model", allowed.status === 200 && allowed.data?.choices?.[0]?.message?.content === "pong", allowed.data);
+}
+
+// ---------------------------------------------------------------- M1: custom node
+const node = await json("/api/nodes", {
+  method: "POST",
+  cookie,
+  body: JSON.stringify({ type: "openai", name: "E2E node", prefix: "e2enode", baseUrl: "http://localhost:20129/v1", apiKey: "test-key" }),
+});
+check("node created", node.status === 201, node.data);
+{
+  const viaNode = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "e2enode/mock-1", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check("node prefix routes", viaNode.status === 200 && viaNode.data?.choices?.[0]?.message?.content === "pong", viaNode.data);
+}
+
+// ---------------------------------------------------------------- M1: pricing override → cost
+{
+  const pricing = await json("/api/pricing", {
+    method: "PUT",
+    cookie,
+    body: JSON.stringify({
+      provider: "openai-compatible",
+      model: "mock-1",
+      inputMicroPerMtok: 1_000_000,
+      outputMicroPerMtok: 1_000_000,
+      cachedInputMicroPerMtok: 0,
+    }),
+  });
+  check("pricing override saved", pricing.status === 200, pricing.data);
+
+  const priced = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "openai-compatible/mock-1", messages: [{ role: "user", content: "price me" }] }),
+  });
+  check("priced chat routed", priced.status === 200, priced.status);
+  await Bun.sleep(300);
+  const costRow = db
+    .query("SELECT cost_micro, endpoint FROM usage_history WHERE model = 'mock-1' ORDER BY id DESC LIMIT 1")
+    .get() as any;
+  check("usage row carries cost", Number(costRow?.cost_micro) > 0 && costRow?.endpoint === "/v1/chat/completions", costRow);
+
+  await json("/api/pricing/openai-compatible/mock-1", { method: "DELETE", cookie });
+}
+
+// ---------------------------------------------------------------- M3: request details
+{
+  await Bun.sleep(300);
+  const recent = await json("/api/logs/recent?limit=1", { cookie });
+  const lastId = recent.data?.items?.[0]?.id;
+  const detail = await json(`/api/logs/requests/${lastId}`, { cookie });
+  const attempts = detail.data?.item?.details ?? [];
+  check(
+    "request details stored for an attempt",
+    detail.status === 200 &&
+      attempts.length >= 1 &&
+      typeof attempts[0]?.data?.url === "string" &&
+      attempts[0].data.url.includes("20129"),
+    detail.data
+  );
+  const failed = db.query("SELECT COUNT(*) AS n FROM request_details WHERE status = 'error'").get() as any;
+  check("request details include failures", Number(failed.n) > 0, failed);
+  const missing = await json("/api/logs/requests/999999", { cookie });
+  check("request details 404 for an unknown id", missing.status === 404, missing.status);
+}
+
+// ---------------------------------------------------------------- M3: model overrides
+{
+  const save = await json("/api/model-states", {
+    method: "PATCH",
+    cookie,
+    body: JSON.stringify({ provider: "anthropic", model: "claude-sonnet-5-5", overrides: { temperature: 0.3, top_p: 0.5 } }),
+  });
+  check(
+    "model overrides saved",
+    save.data?.item?.overrides?.temperature === 0.3 && save.data?.item?.overrides?.top_p === 0.5,
+    save.data
+  );
+
+  const catalog = await json("/api/models", { cookie });
+  const anthropicCatalog = (catalog.data?.providers ?? []).find((p: any) => p.provider === "anthropic");
+  const modelEntry = anthropicCatalog?.models?.find((m: any) => m.id === "claude-sonnet-5-5");
+  check("catalog exposes model overrides", modelEntry?.overrides?.temperature === 0.3, modelEntry);
+
+  const routed = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "anthropic/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "overridden model still routes",
+    routed.status === 200 && routed.data?.choices?.[0]?.message?.content === "pong-claude",
+    routed.data
+  );
+
+  const cleared = await json("/api/model-states", {
+    method: "PATCH",
+    cookie,
+    body: JSON.stringify({ provider: "anthropic", model: "claude-sonnet-5-5", overrides: {} }),
+  });
+  check(
+    "model overrides clear",
+    !!cleared.data?.item?.overrides && Object.keys(cleared.data.item.overrides).length === 0,
+    cleared.data
+  );
+}
+
+// ---------------------------------------------------------------- M4: provider quota
+{
+  const quota = await json("/api/usage/quota", { cookie });
+  const kiroRow = (quota.data?.items ?? []).find((r: any) => r.provider === "kiro");
+  check(
+    "quota rows say which connections support provider usage",
+    !!kiroRow && kiroRow.quotaSupported === true && kiroRow.authType === "oauth",
+    kiroRow
+  );
+
+  const refreshed = await json("/api/usage/quota/refresh", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ id: kiroRow?.id }),
+  });
+  check("quota refresh syncs one connection", refreshed.status === 200 && refreshed.data?.synced === 1, refreshed.data);
+
+  const after = await json("/api/usage/quota", { cookie });
+  const kiroAfter = (after.data?.items ?? []).find((r: any) => r.id === kiroRow?.id);
+  const window = kiroAfter?.providerQuota?.windows?.[0];
+  check(
+    "provider usage endpoint read into a window",
+    window?.usedPercent === 42 && window?.label === "Agentic requests" && kiroAfter?.providerQuota?.plan === "Pro",
+    kiroAfter?.providerQuota
+  );
+  check(
+    "quota window carries a future reset time",
+    typeof window?.resetsAt === "number" && window.resetsAt > Date.now(),
+    window
+  );
+
+  const badRefresh = await json("/api/usage/quota/refresh", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ id: "not-a-connection" }),
+  });
+  check("quota refresh 404s for an unknown connection", badRefresh.status === 404, badRefresh.status);
+}
+
+// ---------------------------------------------------------------- M4: provider presets
+{
+  const providers = await json("/api/providers", { cookie });
+  const byId = new Map<string, any>((providers.data?.items ?? []).map((p: any) => [p.id, p] as [string, any]));
+  const presets = ["coarena", "oneaiapikey", "mistral", "groq", "xai", "together", "fireworks", "cerebras", "perplexity", "moonshot", "qwen"];
+  check(
+    "api-key presets are registered and executable",
+    presets.every((id) => byId.get(id)?.executable === true && byId.get(id)?.auth?.includes("apikey")),
+    presets.filter((id) => byId.get(id)?.executable !== true)
+  );
+  check(
+    "coarena preset carries its public model catalog",
+    (byId.get("coarena")?.models ?? []).some((m: any) => m.id === "claude-fable-5"),
+    (byId.get("coarena")?.models ?? []).length
+  );
+}
+
+// ---------------------------------------------------------------- M4: bulk API keys
+{
+  const bulk = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({
+      provider: "groq",
+      name: "Bulk test",
+      apiKeys: ["bulk-key-1", "bulk-key-2", "bulk-key-1", "  "],
+    }),
+  });
+  const items = bulk.data?.items ?? [];
+  check(
+    "bulk create makes one connection per unique key",
+    bulk.status === 201 && items.length === 2 && bulk.data?.item?.id === items[0]?.id,
+    bulk.data
+  );
+  check(
+    "bulk-created connections are numbered",
+    items[0]?.name === "Bulk test #1" && items[1]?.name === "Bulk test #2",
+    items.map((i: any) => i.name)
+  );
+  const removed = await Promise.all(
+    items.map((i: any) => json(`/api/connections/${i.id}`, { method: "DELETE", cookie }))
+  );
+  check(
+    "bulk-created connections can be removed",
+    removed.every((r) => r.status === 200),
+    removed.map((r) => r.status)
+  );
+}
+
+// ---------------------------------------------------------------- M4: coarena quota
+{
+  const created = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ provider: "coarena", apiKeys: ["coarena-key-one"] }),
+  });
+  const coarenaId = created.data?.item?.id ?? "";
+  const quotaBefore = await json("/api/usage/quota", { cookie });
+  const rowBefore = (quotaBefore.data?.items ?? []).find((r: any) => r.id === coarenaId);
+  check(
+    "coarena api-key connections report quota support",
+    rowBefore?.quotaSupported === true && rowBefore?.authType === "apikey" && rowBefore?.providerLabel === "Coarena",
+    rowBefore
+  );
+
+  const refreshed = await json("/api/usage/quota/refresh", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ id: coarenaId }),
+  });
+  check("coarena quota refresh syncs", refreshed.status === 200 && refreshed.data?.synced === 1, refreshed.data);
+
+  const after = await json("/api/usage/quota", { cookie });
+  const row = (after.data?.items ?? []).find((r: any) => r.id === coarenaId);
+  const spend = (row?.providerQuota?.windows ?? []).find((w: any) => w.id === "daily_spend");
+  const reqs = (row?.providerQuota?.windows ?? []).find((w: any) => w.id === "daily_requests");
+  check(
+    "coarena daily spend window is read from /limits",
+    row?.providerQuota?.error === null && spend?.usedPercent === 25 && spend?.label === "Daily spend",
+    row?.providerQuota
+  );
+  check(
+    "coarena daily request window and plan are read",
+    reqs?.usedPercent === 15 && row?.providerQuota?.plan === "Free plan",
+    row?.providerQuota
+  );
+  check(
+    "coarena windows carry a reset time",
+    typeof spend?.resetsAt === "number" && spend.resetsAt > Date.now(),
+    spend
+  );
+
+  await json(`/api/connections/${coarenaId}`, { method: "DELETE", cookie });
+}
+
+// ---------------------------------------------------------------- M4: oneaiapikey quota
+{
+  const created = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ provider: "oneaiapikey", apiKeys: ["oneai-key"] }),
+  });
+  const oneId = created.data?.item?.id ?? "";
+  check("oneaiapikey connection added", created.status === 201 && !!oneId, created.data);
+
+  const refreshed = await json("/api/usage/quota/refresh", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ id: oneId }),
+  });
+  check("oneaiapikey quota refresh syncs", refreshed.status === 200 && refreshed.data?.synced === 1, refreshed.data);
+
+  const after = await json("/api/usage/quota", { cookie });
+  const row = (after.data?.items ?? []).find((r: any) => r.id === oneId);
+  const credit = (row?.providerQuota?.windows ?? []).find((w: any) => w.id === "credit");
+  check(
+    "oneaiapikey credit window is read from the billing API",
+    row?.quotaSupported === true &&
+      row?.providerQuota?.error === null &&
+      credit?.usedPercent === 25 &&
+      credit?.label === "Credit used",
+    row?.providerQuota
+  );
+  check(
+    "oneaiapikey balance is shown as the plan line",
+    row?.providerQuota?.plan === "$15.00 left of $20.00",
+    row?.providerQuota
+  );
+
+  await json(`/api/connections/${oneId}`, { method: "DELETE", cookie });
+}
+
+// ---------------------------------------------------------------- M4: model sync
+{
+  const created = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "Sync test", baseUrl: "http://localhost:20129/v1", apiKey: "test-key" }),
+  });
+  const id = created.data?.item?.id ?? "";
+  const models = await json(`/api/connections/${id}/models`, { cookie });
+  const ids = (models.data?.items ?? []).map((m: any) => m.id);
+  check(
+    "models sync pulls the provider list",
+    models.status === 200 && ids.includes("mock-1") && ids.includes("mock-claude") && typeof models.data?.syncedAt === "number",
+    models.data
+  );
+  const list = await json("/api/connections", { cookie });
+  const row = (list.data?.items ?? []).find((r: any) => r.id === id);
+  check(
+    "synced model count is stored on the connection",
+    row?.syncedModels === 2 && row?.modelsSyncedAt === models.data?.syncedAt,
+    row
+  );
+
+  const badConn = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "Sync fail", baseUrl: "http://localhost:20129/v1", apiKey: "bad-key" }),
+  });
+  const badModels = await json(`/api/connections/${badConn.data?.item?.id}/models`, { cookie });
+  check(
+    "model sync surfaces provider errors",
+    badModels.status === 502 && badModels.data?.error === "probe_failed",
+    badModels.data
+  );
+
+  await json(`/api/connections/${badConn.data?.item?.id}`, { method: "DELETE", cookie });
+  await json(`/api/connections/${id}`, { method: "DELETE", cookie });
+}
+
+// ---------------------------------------------------------------- M4: tested models for combos
+{
+  const created = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "Picker test", baseUrl: "http://localhost:20129/v1", apiKey: "test-key" }),
+  });
+  const id = created.data?.item?.id ?? "";
+  check("picker connection added", created.status === 201 && !!id, created.data);
+
+  const before = await json("/api/connections/available-models", { cookie });
+  check(
+    "untested connection's models are not offered",
+    before.status === 200 && !(before.data?.items ?? []).some((g: any) => g.connectionId === id),
+    before.data
+  );
+
+  const tested = await json(`/api/connections/${id}/test`, { method: "POST", cookie });
+  check("connection test passes for the picker", tested.status === 200 && tested.data?.ok === true, tested.data);
+
+  const after = await json("/api/connections/available-models", { cookie });
+  const group = (after.data?.items ?? []).find((g: any) => g.connectionId === id);
+  check(
+    "a passing test offers its live model list",
+    group?.provider === "openai-compatible" &&
+      Array.isArray(group?.models) &&
+      group.models.includes("mock-1") &&
+      group.models.includes("mock-claude"),
+    group
+  );
+
+  const bad = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "Picker fail", baseUrl: "http://localhost:20129/v1", apiKey: "bad-key" }),
+  });
+  const badId = bad.data?.item?.id ?? "";
+  const badTest = await json(`/api/connections/${badId}/test`, { method: "POST", cookie });
+  check("a failing test reports 502", badTest.status === 502, badTest.data);
+  const afterBad = await json("/api/connections/available-models", { cookie });
+  check(
+    "failed connection's models are not offered",
+    !(afterBad.data?.items ?? []).some((g: any) => g.connectionId === badId),
+    afterBad.data
+  );
+
+  await json(`/api/connections/${badId}`, { method: "DELETE", cookie });
+  await json(`/api/connections/${id}`, { method: "DELETE", cookie });
+}
+
+// ---------------------------------------------------------------- M4: even key usage and quota skip
+{
+  const addConn = async (name: string) => {
+    const res = await json("/api/connections", {
+      method: "POST",
+      cookie,
+      body: JSON.stringify({ name, baseUrl: "http://localhost:20129/v1", apiKey: "test-key" }),
+    });
+    return res.data?.item?.id ?? "";
+  };
+  const evenA = await addConn("Even A");
+  const evenB = await addConn("Even B");
+  check("even usage test connections added", !!evenA && !!evenB, { evenA, evenB });
+
+  // The harness opens the database read-only; quota snapshots are injected
+  // through a short-lived writable handle (WAL keeps both connections happy).
+  const rw = new Database(join(DATA_DIR, "9r-lite.sqlite"));
+  rw.run("PRAGMA busy_timeout = 3000");
+
+  const chat = () =>
+    json("/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${plaintextKey}` },
+      body: JSON.stringify({ model: "openai-compatible/mock-1", messages: [{ role: "user", content: "ping" }] }),
+    });
+
+  const beforeEven = db.query("SELECT COALESCE(MAX(id), 0) AS maxId FROM usage_history").get() as { maxId: number };
+  let evenChatsOk = true;
+  for (let i = 0; i < 3; i++) {
+    const r = await chat();
+    if (r.status !== 200) evenChatsOk = false;
+  }
+  check("even usage test chats routed", evenChatsOk);
+
+  await Bun.sleep(200);
+  const evenServed = db
+    .query("SELECT connection_id FROM usage_history WHERE id > ? ORDER BY id ASC")
+    .all(beforeEven.maxId) as { connection_id: string | null }[];
+  check(
+    "requests spread across the least-used keys",
+    evenServed.length === 3 &&
+      evenServed[0].connection_id === evenA &&
+      evenServed[1].connection_id === evenB &&
+      evenServed[2].connection_id === evenA,
+    evenServed
+  );
+
+  const markExhausted = (connId: string) =>
+    rw.run(
+      `INSERT INTO quota_state (connection_id, provider, data, fetched_at, error)
+       VALUES (?, 'openai-compatible', ?, ?, NULL)
+       ON CONFLICT(connection_id) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at, error = NULL`,
+      [
+        connId,
+        JSON.stringify({
+          windows: [{ id: "daily_spend", label: "Daily spend", usedPercent: 100, resetsAt: Date.now() + 3_600_000 }],
+        }),
+        Date.now(),
+      ]
+    );
+
+  markExhausted(evenA);
+  const beforeSkip = db.query("SELECT COALESCE(MAX(id), 0) AS maxId FROM usage_history").get() as { maxId: number };
+  const skip = await chat();
+  await Bun.sleep(200);
+  const skipped = db
+    .query("SELECT connection_id FROM usage_history WHERE id > ? ORDER BY id ASC")
+    .all(beforeSkip.maxId) as { connection_id: string | null }[];
+  check(
+    "a key the provider reports as out of quota is skipped",
+    skip.status === 200 && skipped.length === 1 && skipped[0].connection_id === evenB,
+    { status: skip.status, skipped }
+  );
+
+  const all = await json("/api/connections", { cookie });
+  const connIds = ((all.data?.items ?? []) as any[])
+    .filter((r) => r.provider === "openai-compatible")
+    .map((r) => r.id as string);
+  for (const cid of connIds) markExhausted(cid);
+  const blocked = await chat();
+  check(
+    "all keys out of quota answers quota_exhausted",
+    blocked.status === 429 &&
+      (blocked.data?.error?.code === "quota_exhausted" ||
+        String(blocked.data?.error?.message).includes("out of quota")),
+    blocked.data
+  );
+
+  for (const cid of connIds) rw.run("DELETE FROM quota_state WHERE connection_id = ?", [cid]);
+  await json(`/api/connections/${evenA}`, { method: "DELETE", cookie });
+  await json(`/api/connections/${evenB}`, { method: "DELETE", cookie });
+  rw.close();
+}
+
+// ---------------------------------------------------------------- M4: CLI token import
+{
+  const scan = await json("/api/import/scan", { cookie });
+  const item = (scan.data?.items ?? []).find((i: any) => i.id === "claude-code");
+  check(
+    "scan finds a Claude Code login on disk",
+    scan.status === 200 && item?.status === "available" && String(item?.path).includes(".claude"),
+    item
+  );
+  const scanRaw = JSON.stringify(scan.data);
+  check(
+    "scan never returns token values",
+    !scanRaw.includes("fixture-claude-access") && !scanRaw.includes("fixture-claude-refresh"),
+    "token text leaked into /api/import/scan"
+  );
+
+  const imported = await json("/api/import/claude-code", { method: "POST", cookie });
+  const importedId = imported.data?.item?.id ?? "";
+  check(
+    "import stores an oauth claude connection",
+    imported.status === 201 &&
+      imported.data?.item?.provider === "claude" &&
+      imported.data?.item?.authType === "oauth" &&
+      imported.data?.alreadyImported === false,
+    imported.data
+  );
+
+  const again = await json("/api/import/claude-code", { method: "POST", cookie });
+  check(
+    "second import is a no-op",
+    again.status === 200 && again.data?.alreadyImported === true && again.data?.item?.id === importedId,
+    again.data
+  );
+
+  const rescan = await json("/api/import/scan", { cookie });
+  const rescanItem = (rescan.data?.items ?? []).find((i: any) => i.id === "claude-code");
+  check("scan reports the login as imported", rescanItem?.status === "imported", rescanItem);
+
+  const raw = db.query("SELECT data FROM provider_connections WHERE id = ?").get(importedId) as any;
+  check(
+    "imported tokens are encrypted at rest",
+    !!raw && !raw.data.includes("fixture-claude-access") && !!JSON.parse(raw.data).accessEnc,
+    raw?.data?.slice(0, 120)
+  );
+
+  const unknown = await json("/api/import/not-a-cli", { method: "POST", cookie });
+  check("unknown CLI answers 404", unknown.status === 404, unknown.status);
+
+  const removed = await json(`/api/connections/${importedId}`, { method: "DELETE", cookie });
+  check("imported connection can be removed", removed.status === 200, removed.status);
+}
+
+// ---------------------------------------------------------------- M1: backup + import round trip
+{
+  const backup = await fetch(`${BASE}/api/settings/db/backup`, { headers: { cookie } });
+  const bytes = new Uint8Array(await backup.arrayBuffer());
+  check(
+    "backup download",
+    backup.status === 200 && Buffer.from(bytes.slice(0, 16)).toString("latin1") === "SQLite format 3\u0000",
+    backup.status
+  );
+
+  const form = new FormData();
+  form.set("file", new File([bytes], "e2e-backup.sqlite", { type: "application/vnd.sqlite3" }));
+  form.set("confirm", "replace");
+  const imported = await fetch(`${BASE}/api/settings/db/import`, { method: "POST", headers: { cookie }, body: form });
+  const importedJson = (await imported.json().catch(() => null)) as any;
+  check(
+    "backup import round trip",
+    imported.status === 200 && importedJson?.ok === true && Array.isArray(importedJson?.importedTables),
+    importedJson
+  );
+
+  const after = await json("/api/auth/status", { cookie });
+  check("session survives import", after.data?.authenticated === true, after.data);
+}
+
+// cleanup e2e artifacts
+await json(`/api/connections/${conn.data.item.id}`, { method: "DELETE", cookie });
+const leftoverConns = await json("/api/connections", { cookie });
+for (const leftover of leftoverConns.data?.items ?? []) {
+  if (["claude", "codex", "kiro", "antigravity"].includes(leftover.provider)) {
+    await json(`/api/connections/${leftover.id}`, { method: "DELETE", cookie });
+  }
+}
+await json(`/api/keys/${key.data.item.id}`, { method: "DELETE", cookie });
+if (restrictedKeyId) await json(`/api/keys/${restrictedKeyId}`, { method: "DELETE", cookie });
+if (anth.data?.item?.id) await json(`/api/connections/${anth.data.item.id}`, { method: "DELETE", cookie });
+if (node.data?.item?.id) await json(`/api/nodes/${node.data.item.id}`, { method: "DELETE", cookie });
+if (failNodeId) await json(`/api/nodes/${failNodeId}`, { method: "DELETE", cookie });
+if (comboId) await json(`/api/combos/${comboId}`, { method: "DELETE", cookie });
+if (offComboId) await json(`/api/combos/${offComboId}`, { method: "DELETE", cookie });
+await json("/api/aliases/e2e-alias", { method: "DELETE", cookie });
+
+console.log(failures === 0 ? "\nE2E PASS" : `\nE2E FAIL (${failures})`);
+process.exit(failures === 0 ? 0 : 1);

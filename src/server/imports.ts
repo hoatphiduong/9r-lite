@@ -1,0 +1,232 @@
+// Importing OAuth logins that CLI tools already stored on this machine.
+// The files are read locally; tokens are encrypted into provider_connections
+// and never sent back to the dashboard. One import per CLI store: deleting
+// the connection makes the login importable again.
+
+import { Hono } from "hono";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { db } from "./db";
+import { requireSession } from "./auth";
+import { encryptSecret } from "./crypto";
+
+type ParsedLogin = {
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt: number;
+  account?: string;
+};
+
+type CliDef = {
+  id: string;
+  label: string;
+  provider: string;
+  file: (root: string) => string;
+  parse: (json: any) => ParsedLogin | null;
+};
+
+export type CliScanItem = {
+  id: string;
+  label: string;
+  provider: string;
+  path: string;
+  status: "available" | "imported" | "missing" | "invalid";
+  account: string | null;
+  expiresAt: number | null;
+  message: string | null;
+};
+
+function jwtClaims(token: string): Record<string, any> {
+  try {
+    return JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"));
+  } catch {
+    return {};
+  }
+}
+
+const jwtExp = (token?: string): number | null => {
+  if (!token) return null;
+  const exp = Number(jwtClaims(token).exp);
+  return Number.isFinite(exp) && exp > 0 ? exp * 1000 : null;
+};
+
+const CLI_DEFS: CliDef[] = [
+  {
+    id: "claude-code",
+    label: "Claude Code",
+    provider: "claude",
+    file: (root) => join(root, ".claude", ".credentials.json"),
+    parse: (json) => {
+      const oauth = json?.claudeAiOauth;
+      if (typeof oauth?.accessToken !== "string" || !oauth.accessToken) return null;
+      return {
+        accessToken: oauth.accessToken,
+        refreshToken: typeof oauth.refreshToken === "string" ? oauth.refreshToken : undefined,
+        expiresAt: Number(oauth.expiresAt) || Date.now() + 3600_000,
+      };
+    },
+  },
+  {
+    id: "codex-cli",
+    label: "OpenAI Codex CLI",
+    provider: "codex",
+    file: (root) => join(root, ".codex", "auth.json"),
+    parse: (json) => {
+      const tokens = json?.tokens ?? json;
+      const accessToken = tokens?.access_token ?? tokens?.accessToken;
+      if (typeof accessToken !== "string" || !accessToken) return null;
+      const idToken = typeof tokens?.id_token === "string" ? tokens.id_token : undefined;
+      const accountId =
+        typeof tokens?.account_id === "string"
+          ? tokens.account_id
+          : jwtClaims(idToken ?? "")["https://api.openai.com/auth"]?.chatgpt_account_id;
+      return {
+        accessToken,
+        refreshToken:
+          typeof tokens?.refresh_token === "string"
+            ? tokens.refresh_token
+            : typeof tokens?.refreshToken === "string"
+              ? tokens.refreshToken
+              : undefined,
+        expiresAt: jwtExp(accessToken) ?? jwtExp(idToken) ?? Date.now() + 30 * 60_000,
+        account: typeof accountId === "string" ? accountId : undefined,
+      };
+    },
+  },
+  {
+    id: "gemini-cli",
+    label: "Gemini CLI",
+    provider: "gemini",
+    file: (root) => join(root, ".gemini", "oauth_creds.json"),
+    parse: (json) => {
+      if (typeof json?.access_token !== "string" || !json.access_token) return null;
+      return {
+        accessToken: json.access_token,
+        refreshToken: typeof json.refresh_token === "string" ? json.refresh_token : undefined,
+        expiresAt: Number(json.expiry_date) || Date.now() + 3600_000,
+      };
+    },
+  },
+];
+
+const importRoot = () => process.env.IMPORT_ROOT || homedir();
+
+function importedCliIds(): Set<string> {
+  const rows = db.query("SELECT data FROM provider_connections").all() as { data: string }[];
+  const ids = new Set<string>();
+  for (const row of rows) {
+    try {
+      const data = JSON.parse(row.data ?? "{}");
+      if (typeof data.importedFrom === "string") ids.add(data.importedFrom);
+    } catch {
+      /* unreadable rows cannot claim an import */
+    }
+  }
+  return ids;
+}
+
+export function scanCliLogins(): CliScanItem[] {
+  const root = importRoot();
+  const imported = importedCliIds();
+  return CLI_DEFS.map((def) => {
+    const path = def.file(root);
+    const base: CliScanItem = {
+      id: def.id,
+      label: def.label,
+      provider: def.provider,
+      path,
+      status: "missing",
+      account: null,
+      expiresAt: null,
+      message: null,
+    };
+    if (!existsSync(path)) return base;
+    try {
+      const parsed = def.parse(JSON.parse(readFileSync(path, "utf8")));
+      if (!parsed) {
+        return { ...base, status: "invalid", message: "The file is there but the token fields are not." };
+      }
+      return {
+        ...base,
+        status: imported.has(def.id) ? "imported" : "available",
+        account: parsed.account ?? null,
+        expiresAt: parsed.expiresAt,
+      };
+    } catch {
+      return { ...base, status: "invalid", message: "The credential file could not be read as JSON." };
+    }
+  });
+}
+
+export type ImportOutcome =
+  | { ok: true; alreadyImported: boolean; item: { id: string; provider: string; name: string; authType: "oauth" } }
+  | { ok: false; status: number; code: string; message: string };
+
+export function importCliLogin(id: string): ImportOutcome {
+  const def = CLI_DEFS.find((d) => d.id === id);
+  if (!def) return { ok: false, status: 404, code: "unknown_cli", message: "Unknown CLI tool." };
+
+  const existing = db
+    .query("SELECT id, provider, name, auth_type, data FROM provider_connections")
+    .all() as { id: string; provider: string; name: string | null; auth_type: string; data: string }[];
+  for (const row of existing) {
+    try {
+      if (JSON.parse(row.data ?? "{}").importedFrom === def.id) {
+        return {
+          ok: true,
+          alreadyImported: true,
+          item: { id: row.id, provider: row.provider, name: row.name ?? def.label, authType: "oauth" },
+        };
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const path = def.file(importRoot());
+  if (!existsSync(path)) {
+    return { ok: false, status: 400, code: "cli_not_found", message: `${def.label} has not stored a login on this machine.` };
+  }
+  let parsed: ParsedLogin | null = null;
+  try {
+    parsed = def.parse(JSON.parse(readFileSync(path, "utf8")));
+  } catch {
+    return { ok: false, status: 400, code: "unreadable", message: "The credential file could not be read as JSON." };
+  }
+  if (!parsed) {
+    return { ok: false, status: 400, code: "invalid_credentials", message: "The credential file did not have the expected token fields." };
+  }
+
+  const connectionId = crypto.randomUUID();
+  const now = Date.now();
+  const name = `${def.label} (imported)`;
+  const data = {
+    kind: "oauth",
+    accessEnc: encryptSecret(parsed.accessToken),
+    refreshEnc: parsed.refreshToken ? encryptSecret(parsed.refreshToken) : undefined,
+    expiresAt: parsed.expiresAt,
+    account: parsed.account,
+    importedFrom: def.id,
+  };
+  db.run(
+    `INSERT INTO provider_connections
+       (id, provider, auth_type, name, priority, is_active, test_status, data, created_at, updated_at)
+     VALUES (?, ?, 'oauth', ?, 100, 1, 'untested', ?, ?, ?)`,
+    [connectionId, def.provider, name, JSON.stringify(data), now, now]
+  );
+  return { ok: true, alreadyImported: false, item: { id: connectionId, provider: def.provider, name, authType: "oauth" } };
+}
+
+export const importRoutes = new Hono();
+importRoutes.use("*", requireSession);
+
+importRoutes.get("/scan", (c) => c.json({ items: scanCliLogins() }));
+
+importRoutes.post("/:id", (c) => {
+  const outcome = importCliLogin(c.req.param("id"));
+  if (!outcome.ok) {
+    return c.json({ error: outcome.code, message: outcome.message }, outcome.status as any);
+  }
+  return c.json({ item: outcome.item, alreadyImported: outcome.alreadyImported }, outcome.alreadyImported ? 200 : 201);
+});
