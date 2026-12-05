@@ -22,6 +22,28 @@ Run 9r-lite on an always-on PC and access its dashboard and API from devices in 
 
    Copy the HTTPS origin from `tailscale serve status` into `TAILSCALE_URL` in `.env`, then restart the gateway. It will appear as the Tailscale base URL on the Endpoint page for devices in the tailnet. Keep both 9r-lite and Tailscale running while remote access is needed.
 
+## Docker (alternative to steps 2-3)
+
+Run the gateway and prebuilt dashboard as one container:
+
+```sh
+cp .env.example .env   # set strong JWT_SECRET, APP_SECRET and INITIAL_PASSWORD
+docker compose up -d --build
+```
+
+The dashboard is served at http://localhost:20128. Compose publishes the port on 127.0.0.1 only, matching the loopback guidance below; change the `ports` mapping in `docker-compose.yml` if you want LAN access. Data (SQLite database and settings) lives in the `9r-data` Docker volume: `docker compose down` keeps it, `docker compose down -v` deletes it.
+
+The CLI Tools and import features read and write the container's home directory, not the host's. To use them, mount the relevant host config directories into `/home/bun` (for example `-v ~/.codex:/home/bun/.codex`).
+
+Tailscale Serve from step 4 works unchanged; it proxies the host's loopback port 20128 into the container.
+
+Inside the container, requests appear to come from the Docker network gateway, so the loopback-only Database backup/import endpoints in Settings return `loopback_only`. Back up the SQLite database with Docker instead:
+
+```sh
+docker compose exec app bun -e "import { Database } from 'bun:sqlite'; new Database('/app/data/9r-lite.sqlite').run('VACUUM INTO ?', ['/app/data/backup.sqlite'])"
+docker compose cp app:/app/data/backup.sqlite ./9r-lite-backup.sqlite
+```
+
 ## Client devices
 
 - Open the HTTPS URL reported by `tailscale serve status` to use the dashboard and sign in with the 9r-lite password.
