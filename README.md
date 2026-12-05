@@ -27,11 +27,12 @@ Run 9r-lite on an always-on PC and access its dashboard and API from devices in 
 Run the gateway and prebuilt dashboard as one container:
 
 ```sh
-cp .env.example .env   # set strong JWT_SECRET, APP_SECRET and INITIAL_PASSWORD
 docker compose up -d --build
 ```
 
-The dashboard is served at http://localhost:20128. Compose publishes the port on 127.0.0.1 only, matching the loopback guidance below; change the `ports` mapping in `docker-compose.yml` if you want LAN access. Data (SQLite database and settings) lives in the `9r-data` Docker volume: `docker compose down` keeps it, `docker compose down -v` deletes it.
+The dashboard is served at http://localhost:20128 with the default password `123456` — change it in Settings after the first login. `JWT_SECRET` and `APP_SECRET` are generated on first start and stored in the `9r-data` volume so they survive restarts. To override any setting, copy `.env.example` to `.env` and edit it before starting.
+
+Compose publishes the port on 127.0.0.1 only, matching the loopback guidance below; change the `ports` mapping in `docker-compose.yml` if you want LAN access. Data (SQLite database and settings) lives in the `9r-data` Docker volume: `docker compose down` keeps it, `docker compose down -v` deletes it.
 
 The CLI Tools and import features read and write the container's home directory, not the host's. To use them, mount the relevant host config directories into `/home/bun` (for example `-v ~/.codex:/home/bun/.codex`).
 

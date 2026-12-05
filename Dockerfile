@@ -24,6 +24,8 @@ RUN bun install --production --frozen-lockfile
 
 COPY src/server ./src/server
 COPY --from=build /app/dist ./dist
+COPY docker-entrypoint.sh /usr/local/bin/9r-entrypoint.sh
+RUN chmod +x /usr/local/bin/9r-entrypoint.sh
 
 RUN mkdir -p /app/data && chown -R bun:bun /app/data
 USER bun
@@ -31,4 +33,5 @@ USER bun
 EXPOSE 20128
 VOLUME ["/app/data"]
 
+ENTRYPOINT ["/usr/local/bin/9r-entrypoint.sh"]
 CMD ["bun", "src/server/index.ts"]
