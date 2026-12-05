@@ -38,6 +38,8 @@ The CLI Tools and import features read and write the container's home directory,
 
 Tailscale Serve from step 4 works unchanged; it proxies the host's loopback port 20128 into the container.
 
+To keep the service available after a reboot, enable "Start Docker Desktop when you sign in" in Docker Desktop and "Start on Login" in Tailscale. The container uses `restart: unless-stopped` and the `tailscale serve` config is persistent, so once the apps start after login the gateway and its tailnet URL come back automatically.
+
 Inside the container, requests appear to come from the Docker network gateway, so the loopback-only Database backup/import endpoints in Settings return `loopback_only`. Back up the SQLite database with Docker instead:
 
 ```sh
