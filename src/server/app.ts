@@ -45,7 +45,7 @@ app.all("/v1/*", (c) =>
 const dist = join(process.cwd(), "dist", "web");
 if (existsSync(join(dist, "index.html"))) {
   app.use("*", serveStatic({ root: dist }));
-  app.get("*", serveStatic({ path: join(dist, "index.html") }));
+  app.get("*", serveStatic({ root: dist, path: "index.html" }));
 }
 
 app.onError((err, c) => {
