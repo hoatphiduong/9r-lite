@@ -24,13 +24,13 @@ Run 9r-lite on an always-on PC and access its dashboard and API from devices in 
 
 ## Docker (alternative to steps 2-3)
 
-Run the gateway and prebuilt dashboard as one container:
+Run the gateway and prebuilt dashboard as one container. Set `GIT_COMMIT` to the 40-character source commit before building if you want Settings to compare this image with GitHub; leave it unset when the build does not correspond to a clean commit:
 
 ```sh
-docker compose up -d --build
+GIT_COMMIT=$(git rev-parse HEAD) docker compose up -d --build
 ```
 
-The dashboard is served at http://localhost:20128 with the default password `123456` — change it in Settings after the first login. `JWT_SECRET` and `APP_SECRET` are generated on first start and stored in the `9r-data` volume so they survive restarts. To override any setting, copy `.env.example` to `.env` and edit it before starting.
+The dashboard is served at http://localhost:20128. `JWT_SECRET`, `APP_SECRET` and the first-run password are generated on first start and stored in the `9r-data` volume so they survive restarts; read the password with `docker compose exec app cat /app/data/secrets.env` and change it in Settings after the first login. To override any setting, copy `.env.example` to `.env` and edit it before starting.
 
 Compose publishes the port on 127.0.0.1 only, matching the loopback guidance below; change the `ports` mapping in `docker-compose.yml` if you want LAN access. Data (SQLite database and settings) lives in the `9r-data` Docker volume: `docker compose down` keeps it, `docker compose down -v` deletes it.
 
@@ -40,7 +40,7 @@ Tailscale Serve from step 4 works unchanged; it proxies the host's loopback port
 
 To keep the service available after a reboot, enable "Start Docker Desktop when you sign in" in Docker Desktop and "Start on Login" in Tailscale. The container uses `restart: unless-stopped` and the `tailscale serve` config is persistent, so once the apps start after login the gateway and its tailnet URL come back automatically.
 
-Inside the container, requests appear to come from the Docker network gateway, so the loopback-only Database backup/import endpoints in Settings return `loopback_only`. Back up the SQLite database with Docker instead:
+Database backup and import in Settings require re-entering the dashboard password. You can also back up the SQLite database with Docker:
 
 ```sh
 docker compose exec app bun -e "import { Database } from 'bun:sqlite'; new Database('/app/data/9r-lite.sqlite').run('VACUUM INTO ?', ['/app/data/backup.sqlite'])"

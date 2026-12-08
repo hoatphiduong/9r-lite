@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useAutoRefresh } from "../lib/useAutoRefresh";
-import { Boxes, ChevronDown, Cloud, Download, ExternalLink, KeyRound, Loader2, Pencil, Plus, RefreshCw, Search, Server, Trash2, Zap } from "lucide-react";
+import { Boxes, ChevronDown, Cloud, Download, ExternalLink, KeyRound, Loader2, Pencil, Plus, Power, RefreshCw, Search, Server, Trash2, Zap } from "lucide-react";
 import {
   api,
   ApiError,
@@ -32,6 +32,7 @@ import {
 } from "../components/ui";
 
 function statusBadge(conn: ConnectionItem) {
+  if (!conn.isActive) return <StatusBadge>Paused</StatusBadge>;
   if (conn.rateLimitedUntil && conn.rateLimitedUntil > Date.now())
     return <StatusBadge tone="warning">Cooling down</StatusBadge>;
   if (conn.testStatus === "ok") return <StatusBadge tone="success">Connected</StatusBadge>;
@@ -280,6 +281,19 @@ export default function Providers() {
   const noteSynced = useCallback((id: string, count: number, syncedAt: number) => {
     setConnections((list) => list.map((c) => (c.id === id ? { ...c, syncedModels: count, modelsSyncedAt: syncedAt } : c)));
   }, []);
+
+  const toggleConnection = async (conn: ConnectionItem) => {
+    try {
+      const res = await api<{ item: ConnectionItem }>(`/api/connections/${conn.id}`, {
+        method: "PATCH",
+        json: { isActive: !conn.isActive },
+      });
+      setConnections((list) => list.map((c) => (c.id === conn.id ? { ...c, ...res.item } : c)));
+      toast.push(res.item.isActive ? "Connection resumed." : "Connection paused.");
+    } catch (err) {
+      toast.push(err instanceof ApiError ? err.message : "Could not update the connection.", "error");
+    }
+  };
 
   const confirmDelete = async () => {
     if (!deleting) return;
@@ -532,6 +546,12 @@ export default function Providers() {
                               >
                                 <Zap className="size-3.5" /> Test
                               </Button>
+                              <IconButton
+                                label={conn.isActive ? `Pause ${conn.name}` : `Resume ${conn.name}`}
+                                onClick={() => void toggleConnection(conn)}
+                              >
+                                <Power className={cx("size-4", !conn.isActive && "text-text-faint")} />
+                              </IconButton>
                               {conn.authType === "apikey" && (
                                 <IconButton label={`Edit ${conn.name}`} onClick={() => openEditForm(conn)}>
                                   <Pencil className="size-4" />
@@ -747,8 +767,8 @@ export default function Providers() {
             htmlFor="conn-url"
             hint={
               form.provider === "openai-compatible"
-                ? "Must speak the OpenAI chat completions API."
-                : "Leave blank for the provider default; override for proxies."
+                ? "Must speak the OpenAI chat completions API. https://, or http:// for localhost."
+                : "Leave blank for the provider default; override for proxies. https://, or http:// for localhost."
             }
           >
             <Input
@@ -764,7 +784,7 @@ export default function Providers() {
             htmlFor="conn-keys"
             hint={
               editingConnection
-                ? "Leave blank to keep the current key. The key is stored encrypted with APP_SECRET."
+                ? "Leave blank to keep the current key, unless you change the base URL host — then the key is required. Stored encrypted with APP_SECRET."
                 : "One key per line — each key becomes its own connection. Stored encrypted with APP_SECRET."
             }
           >
@@ -840,11 +860,11 @@ export default function Providers() {
               />
             </Field>
           </div>
-          <Field label="Base URL" htmlFor="node-url">
+          <Field label="Base URL" htmlFor="node-url" hint="https://, or http:// for localhost. A LAN address needs ALLOW_HTTP_UPSTREAM=1.">
             <Input
               id="node-url"
               inputMode="url"
-              placeholder="http://192.168.1.20:11434/v1"
+              placeholder="https://node.example.com/v1"
               value={nodeForm.baseUrl}
               onChange={(e) => setNodeForm((f) => ({ ...f, baseUrl: e.target.value }))}
             />
@@ -933,7 +953,7 @@ export default function Providers() {
         onClose={() => setDeleting(null)}
         onConfirm={() => void confirmDelete()}
         title={`Remove “${deleting?.name}”?`}
-        body="The gateway will stop using this connection. Usage history stays intact."
+        body="The gateway will stop using this connection. If a combo pins it, remove the pin from Combos before deleting. Usage history stays intact."
         confirmLabel="Remove connection"
         busy={deleteBusy}
       />

@@ -5,6 +5,7 @@ import { Hono } from "hono";
 import { db } from "./db";
 import { requireSession } from "./auth";
 import { decryptSecret, encryptSecret } from "./crypto";
+import { baseUrlError, originOf } from "./baseUrl";
 import type { NodeRow } from "./router";
 
 type NodeBody = {
@@ -41,15 +42,6 @@ function toNodeItem(row: NodeRow, reveal = false) {
 
 const PREFIX_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 
-function validHttpUrl(raw: string): boolean {
-  try {
-    const url = new URL(raw);
-    return url.protocol === "http:" || url.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 const COLUMNS = "id, type, name, prefix, base_url, data, is_active, created_at";
 
 export const nodesRoutes = new Hono();
@@ -76,8 +68,9 @@ nodesRoutes.post("/", async (c) => {
     return c.json({ error: "invalid_prefix", message: "Prefix must start with a letter or digit and use letters, digits, - or _." }, 400);
   }
   const rawBase = typeof body.baseUrl === "string" ? body.baseUrl.trim().replace(/\/+$/, "") : "";
-  if (!validHttpUrl(rawBase)) {
-    return c.json({ error: "invalid_base_url", message: "Base URL must be a valid http(s) URL." }, 400);
+  const baseError = baseUrlError(rawBase);
+  if (baseError) {
+    return c.json({ error: "invalid_base_url", message: baseError }, 400);
   }
   const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
   if (!apiKey) return c.json({ error: "api_key_required", message: "API key is required." }, 400);
@@ -105,9 +98,8 @@ nodesRoutes.patch("/:id", async (c) => {
   } catch {
     return c.json({ error: "invalid_body" }, 400);
   }
-  if (typeof body.name === "string" && body.name.trim()) {
-    db.run("UPDATE provider_nodes SET name = ? WHERE id = ?", [body.name.trim().slice(0, 60), id]);
-  }
+  const nextName = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 60) : null;
+  let nextPrefix: string | null = null;
   if (typeof body.prefix === "string" && body.prefix.trim() !== row.prefix) {
     const prefix = body.prefix.trim();
     if (!PREFIX_RE.test(prefix)) {
@@ -116,15 +108,28 @@ nodesRoutes.patch("/:id", async (c) => {
     if (db.query("SELECT 1 FROM provider_nodes WHERE prefix = ? AND id != ?").get(prefix, id)) {
       return c.json({ error: "prefix_taken", message: `“${prefix}” is already in use.` }, 409);
     }
-    db.run("UPDATE provider_nodes SET prefix = ? WHERE id = ?", [prefix, id]);
+    nextPrefix = prefix;
   }
+  let nextBase: string | null = null;
   if (typeof body.baseUrl === "string") {
     const rawBase = body.baseUrl.trim().replace(/\/+$/, "");
-    if (!validHttpUrl(rawBase)) {
-      return c.json({ error: "invalid_base_url", message: "Base URL must be a valid http(s) URL." }, 400);
+    const baseError = baseUrlError(rawBase);
+    if (baseError) {
+      return c.json({ error: "invalid_base_url", message: baseError }, 400);
     }
-    db.run("UPDATE provider_nodes SET base_url = ? WHERE id = ?", [rawBase, id]);
+    // A new host would receive the stored key, so it has to be supplied again.
+    const hasNewKey = typeof body.apiKey === "string" && body.apiKey.trim() !== "";
+    if (originOf(rawBase) !== originOf(row.base_url) && !hasNewKey) {
+      return c.json(
+        { error: "api_key_required", message: "Enter the API key again when you change the base URL host." },
+        400
+      );
+    }
+    nextBase = rawBase;
   }
+  if (nextName) db.run("UPDATE provider_nodes SET name = ? WHERE id = ?", [nextName, id]);
+  if (nextPrefix) db.run("UPDATE provider_nodes SET prefix = ? WHERE id = ?", [nextPrefix, id]);
+  if (nextBase) db.run("UPDATE provider_nodes SET base_url = ? WHERE id = ?", [nextBase, id]);
   if (typeof body.isActive === "boolean") {
     db.run("UPDATE provider_nodes SET is_active = ? WHERE id = ?", [body.isActive ? 1 : 0, id]);
   }

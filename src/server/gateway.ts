@@ -19,10 +19,12 @@ import {
   planFor,
   quotaExhausted,
   shouldFallback,
+  TRANSPORT_COOLDOWN_MS,
   type ConnRow,
 } from "./router";
-import { buildExec, callUpstream, type Exec } from "./executors";
+import { buildExec, callUpstream, redactUrl, UpstreamTimeoutError, type Exec } from "./executors";
 import { applyTokenSavers } from "./token-saver";
+import { compressionMode } from "./compression";
 import { estimatedUsage, recordRequestDetail, recordUsage, type UsageStatus } from "./usage";
 import { estimateMessagesTokens, sseStream, SSE_HEADERS, type Usage } from "./translate/sse";
 import {
@@ -61,7 +63,7 @@ function clientError(format: ClientFormat, status: number, message: string, code
 }
 
 type AuthResult = { ok: true; keyId: string | null; allow: string[] | null } | { ok: false; response: Response };
-type KeyRow = { id: string; is_active: number; access_restricted: number; access_allow: string | null };
+type KeyRow = { id: string; is_active: number; access_restricted: number; access_allow: string | null; last_used_at: number | null };
 
 function authenticate(c: { req: { header: (n: string) => string | undefined } }, format: ClientFormat): AuthResult {
   const settings = getSettings();
@@ -72,7 +74,7 @@ function authenticate(c: { req: { header: (n: string) => string | undefined } },
   let row: KeyRow | null = null;
   if (key) {
     row = db
-      .query("SELECT id, is_active, access_restricted, access_allow FROM api_keys WHERE key_lookup = ?")
+      .query("SELECT id, is_active, access_restricted, access_allow, last_used_at FROM api_keys WHERE key_lookup = ?")
       .get(hmacHex(key)) as KeyRow | null;
   }
 
@@ -82,7 +84,11 @@ function authenticate(c: { req: { header: (n: string) => string | undefined } },
   }
   if (!row || !row.is_active) return { ok: true, keyId: null, allow: null };
 
-  db.run("UPDATE api_keys SET last_used_at = ? WHERE id = ?", [Date.now(), row.id]);
+  const lastUsed = row.last_used_at ?? 0;
+  const now = Date.now();
+  if (now - lastUsed >= 60_000) {
+    db.run("UPDATE api_keys SET last_used_at = ? WHERE id = ?", [now, row.id]);
+  }
   let allow: string[] | null = null;
   if (row.access_restricted) {
     try {
@@ -97,8 +103,86 @@ function authenticate(c: { req: { header: (n: string) => string | undefined } },
 function allowedByKey(allow: string[] | null, requested: string, plan: ReturnType<typeof planFor>): boolean {
   if (!allow) return true;
   if (allow.includes(requested)) return true;
-  if (plan.combo && allow.includes(plan.combo)) return true;
-  return plan.targets.some((t) => allow.includes(`${t.provider}/${t.model}`) || allow.includes(t.model));
+  if (plan.targets.length === 0) return false;
+  return plan.targets.every((t) => allow.includes(`${t.provider}/${t.model}`) || allow.includes(t.model));
+}
+
+// ---------------------------------------------------------------- guardrails
+// A single-user gateway still needs bounds: an oversized body, a runaway client
+// or a pile of parallel requests would otherwise exhaust memory and starve the
+// accounts that still have quota. All three limits are env-tunable; 0 disables.
+
+const MAX_BODY_BYTES = Math.max(1_024, Number(process.env.MAX_BODY_BYTES ?? 8 * 1024 * 1024));
+const RATE_LIMIT_PER_MIN = Math.max(0, Number(process.env.GATEWAY_RATE_LIMIT ?? 300));
+const MAX_CONCURRENCY = Math.max(0, Number(process.env.GATEWAY_MAX_CONCURRENCY ?? 32));
+
+const hits = new Map<string, number[]>();
+let inFlight = 0;
+
+function rateLimited(bucket: string): boolean {
+  if (RATE_LIMIT_PER_MIN <= 0) return false;
+  const now = Date.now();
+  const list = (hits.get(bucket) ?? []).filter((t) => now - t < 60_000);
+  if (list.length >= RATE_LIMIT_PER_MIN) {
+    hits.set(bucket, list);
+    return true;
+  }
+  list.push(now);
+  hits.set(bucket, list);
+  if (hits.size > 2_000) {
+    for (const [key, times] of hits) {
+      if (!times.some((t) => now - t < 60_000)) hits.delete(key);
+    }
+  }
+  return false;
+}
+
+function acquireSlot(): boolean {
+  if (MAX_CONCURRENCY <= 0) return true;
+  if (inFlight >= MAX_CONCURRENCY) return false;
+  inFlight++;
+  return true;
+}
+
+function releaseSlot() {
+  inFlight = Math.max(0, inFlight - 1);
+}
+
+async function readJsonBody(
+  c: any,
+  format: ClientFormat
+): Promise<{ ok: true; value: Any } | { ok: false; response: Response }> {
+  const tooLarge = () =>
+    clientError(format, 413, `Request body is larger than ${MAX_BODY_BYTES} bytes.`, "payload_too_large");
+  const declared = Number(c.req.header("content-length") ?? 0);
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) return { ok: false, response: tooLarge() };
+
+  const stream = c.req.raw.body;
+  if (!stream) return { ok: false, response: clientError(format, 400, "Request body must be JSON.", "invalid_json") };
+
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_BODY_BYTES) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, response: tooLarge() };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, response: clientError(format, 400, "Request body must be JSON.", "invalid_json") };
+  }
+
+  try {
+    return { ok: true, value: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Any };
+  } catch {
+    return { ok: false, response: clientError(format, 400, "Request body must be JSON.", "invalid_json") };
+  }
 }
 
 function modelDisabled(provider: string, model: string): boolean {
@@ -170,22 +254,29 @@ const BYPASS = (v: string | undefined) => (v ?? "").trim().toLowerCase() === "of
 async function handleChat(c: any, format: ClientFormat, sessionAuth = false) {
   const auth = sessionAuth ? { ok: true as const, keyId: null, allow: null } : authenticate(c, format);
   if (!auth.ok) return auth.response;
-
-  let raw: Any;
-  try {
-    raw = await c.req.json();
-  } catch {
-    return clientError(format, 400, "Request body must be JSON.", "invalid_json");
+  if (rateLimited(auth.keyId ?? "anon")) {
+    return clientError(format, 429, "Too many requests. Slow down and retry.", "rate_limited");
   }
+  if (!acquireSlot()) {
+    return clientError(format, 503, "The gateway is busy. Try again shortly.", "server_busy");
+  }
+  try {
+    return await handleChatInner(c, format, auth);
+  } finally {
+    releaseSlot();
+  }
+}
+
+async function handleChatInner(c: any, format: ClientFormat, auth: { keyId: string | null; allow: string[] | null }) {
+  const parsedBody = await readJsonBody(c, format);
+  if (!parsedBody.ok) return parsedBody.response;
+  const raw: Any = parsedBody.value;
   const requested = typeof raw.model === "string" ? raw.model : "";
   if (!requested) return clientError(format, 400, "Missing required field: model.", "missing_model");
 
   const wantStream = raw.stream === true;
   const hubBase: Any = format === "claude" ? claudeToOpenAIRequest(raw, requested) : raw;
   hubBase.model = requested;
-  const bypass = BYPASS(c.req.header("x-9r-token-saver"));
-  await applyTokenSavers(hubBase, bypass);
-
   const plan = planFor(requested);
   if (!allowedByKey(auth.allow, requested, plan)) {
     return clientError(format, 403, `This API key is not allowed to use “${requested}”.`, "model_not_allowed");
@@ -199,8 +290,12 @@ async function handleChat(c: any, format: ClientFormat, sessionAuth = false) {
   }
   const targets = executable.filter((t) => !modelDisabled(t.provider, t.model));
   if (targets.length === 0) {
-    return clientError(format, 503, "This model is disabled under Usage → Models.", "model_disabled");
+    return clientError(format, 503, "This model is disabled in the model catalog settings.", "model_disabled");
   }
+
+  const bypass = BYPASS(c.req.header("x-9r-token-saver"));
+  const mode = compressionMode(c.req.header("x-9r-compression"));
+  await applyTokenSavers(hubBase, bypass, mode);
 
   const endpoint = format === "claude" ? "/v1/messages" : "/v1/chat/completions";
   const promptChars = JSON.stringify(hubBase.messages ?? []).length;
@@ -208,6 +303,7 @@ async function handleChat(c: any, format: ClientFormat, sessionAuth = false) {
   const tried = new Set<string>();
   let lastFailure: { status: number; message: string } | null = null;
   let quotaBlocked = false;
+  let cooldownBlocked = false;
 
   for (const target of targets) {
     if (target.provider.startsWith("node:")) {
@@ -241,7 +337,10 @@ async function handleChat(c: any, format: ClientFormat, sessionAuth = false) {
       const key = `${target.provider}|${target.model}|${conn.id}`;
       if (tried.has(key)) continue;
       tried.add(key);
-      if (!availableNow(conn)) continue;
+      if (!availableNow(conn)) {
+        cooldownBlocked = true;
+        continue;
+      }
       if (quotaExhausted(conn.id)) {
         quotaBlocked = true;
         continue;
@@ -266,6 +365,9 @@ async function handleChat(c: any, format: ClientFormat, sessionAuth = false) {
       "Every account for this provider is out of quota until its window resets. Add another key or wait for the reset.",
       "quota_exhausted"
     );
+  }
+  if (!lastFailure && cooldownBlocked) {
+    return clientError(format, 429, "All accounts are cooling down. Try again shortly.", "rate_limited");
   }
   if (!lastFailure) {
     return clientError(format, 502, "Could not reach any upstream provider.", "upstream_unreachable");
@@ -334,7 +436,7 @@ async function attemptOnce(
         requestedModel: requested,
         targetModel: target.model,
         format: exec?.format ?? null,
-        url: exec?.url ?? null,
+        url: exec ? redactUrl(exec.url) : null,
         stream: wantStream,
         promptChars,
         estimatedPrompt,
@@ -362,9 +464,16 @@ async function attemptOnce(
     upstream = await callUpstream(exec, body, c.req.raw.signal);
   } catch (err) {
     const aborted = c.req.raw.signal.aborted;
-    console.error(`[9r] upstream fetch failed for ${exec.url}:`, err);
+    console.error(`[9r] upstream fetch failed for ${redactUrl(exec.url)}:`, err);
     attemptLog(aborted ? "aborted" : "error", null, { error: String(err), ms: Date.now() - started });
     if (aborted) return { done: true, response: new Response(null, { status: 499 }) };
+    if (conn) {
+      const reason = err instanceof UpstreamTimeoutError ? "Upstream timed out." : "Could not reach the upstream provider.";
+      markCooldown(conn.id, TRANSPORT_COOLDOWN_MS, reason);
+    }
+    if (err instanceof UpstreamTimeoutError) {
+      return { done: false, failure: { status: 504, message: "The upstream provider did not respond in time." } };
+    }
     return { done: false, failure: { status: 502, message: "Could not reach the upstream provider." } };
   }
 
@@ -383,7 +492,8 @@ async function attemptOnce(
       ms: Date.now() - started,
     });
     if (shouldFallback(upstream.status)) {
-      if (conn) markCooldown(conn.id, cooldownFor(upstream.status, upstream.headers.get("retry-after")), message);
+      const signal = text ? text.slice(0, 8000) : message;
+      if (conn) markCooldown(conn.id, cooldownFor(upstream.status, upstream.headers.get("retry-after"), signal), message);
       return { done: false, failure: { status: upstream.status, message } };
     }
     // Request-scoped rejection (a 4xx that is not an account fault, e.g. a model
@@ -394,7 +504,31 @@ async function attemptOnce(
     return { done: false, failure: { status: upstream.status, message, requestScoped: true } };
   }
 
-  if (conn) clearCooldown(conn.id);
+  // A 200 that is not an event stream (a JSON error body, an HTML error page)
+  // would reach the client as an empty success, so fall back to another account.
+  if (wantStream && upstream.body) {
+    const ctype = (upstream.headers.get("content-type") ?? "").toLowerCase();
+    if (ctype && !ctype.includes("text/event-stream")) {
+      const text = await upstream.text().catch(() => "");
+      let message = "The upstream provider did not return a stream.";
+      try {
+        const parsed = JSON.parse(text);
+        message = parsed?.error?.message || parsed?.message || message;
+      } catch {
+        if (text) message = text.slice(0, 300);
+      }
+      attemptLog("error", null, {
+        upstreamStatus: upstream.status,
+        error: message.slice(0, 300),
+        ms: Date.now() - started,
+      });
+      return { done: false, failure: { status: 502, message } };
+    }
+  }
+
+  // A streaming response is only proven good once it ends, so its cooldown is
+  // cleared from record() below rather than here.
+  if (conn && !(wantStream && upstream.body)) clearCooldown(conn.id);
 
   if (wantStream && upstream.body) {
     const state: ChunkState = { usage: null, finishReason: null };
@@ -414,6 +548,7 @@ async function attemptOnce(
 
     const record = (status: "ok" | "error" | "aborted", err?: unknown) => {
       const usage = state.usage ?? estimatedUsage(promptChars, completionChars);
+      if (status === "ok" && conn) clearCooldown(conn.id);
       attemptLog(status, usage, {
         stream: true,
         ms: Date.now() - started,
@@ -506,7 +641,14 @@ async function attemptOnce(
     json = JSON.parse(text);
   } catch {
     attemptLog("error", null, { error: "unparseable upstream body", ms: Date.now() - started });
-    return { done: true, response: clientError(format, 502, "Upstream returned a non-JSON body.", "bad_upstream") };
+    return { done: false, failure: { status: 502, message: "The upstream provider returned a non-JSON body." } };
+  }
+
+  // Some providers answer 200 with an error object; let another account try.
+  if (json && typeof json === "object" && json.error) {
+    const message = String(json.error?.message ?? json.error ?? "The upstream provider returned an error.").slice(0, 300);
+    attemptLog("error", null, { upstreamStatus: upstream.status, error: message, ms: Date.now() - started });
+    return { done: false, failure: { status: 502, message } };
   }
 
   const hubJson = jsonToHub(exec.format, json, requested, promptChars);
@@ -529,12 +671,9 @@ gatewayRoutes.post("/messages", (c) => handleChat(c, "claude"));
 gatewayRoutes.post("/messages/count_tokens", async (c) => {
   const auth = authenticate(c, "claude");
   if (!auth.ok) return auth.response;
-  let body: Any;
-  try {
-    body = await c.req.json();
-  } catch {
-    return clientError("claude", 400, "Request body must be JSON.");
-  }
+  const parsed = await readJsonBody(c, "claude");
+  if (!parsed.ok) return parsed.response;
+  const body: Any = parsed.value;
   const tokens = estimateMessagesTokens(body.messages ?? body.system ?? []);
   return Response.json({ input_tokens: tokens });
 });
@@ -554,8 +693,10 @@ gatewayRoutes.get("/models", (c) => {
       (db.query("SELECT COUNT(*) AS n FROM provider_connections WHERE provider = ? AND is_active = 1").get(p.id) as { n: number }).n > 0;
     if (!hasConns) continue;
     for (const m of p.models) {
-      if (!modelDisabled(p.id, m.id)) ids.set(`${p.id}/${m.id}`, m.label);
-      ids.set(m.id, m.label);
+      if (!modelDisabled(p.id, m.id)) {
+        ids.set(`${p.id}/${m.id}`, m.label);
+        ids.set(m.id, m.label);
+      }
     }
   }
   const aliases = db.query("SELECT alias, target FROM aliases").all() as { alias: string; target: string }[];
@@ -563,8 +704,10 @@ gatewayRoutes.get("/models", (c) => {
   // Models actually used through openai-compatible connections (their catalog
   // is upstream-defined, so recent usage is the best available list).
   const used = db
-    .query("SELECT DISTINCT provider, model FROM usage_history WHERE model IS NOT NULL ORDER BY ts DESC LIMIT 200")
-    .all() as { provider: string | null; model: string }[];
+    .query(
+      "SELECT provider, model, MAX(ts) AS last_ts FROM usage_history WHERE model IS NOT NULL AND ts >= ? GROUP BY provider, model ORDER BY last_ts DESC LIMIT 200"
+    )
+    .all(Date.now() - 30 * 86_400_000) as { provider: string | null; model: string }[];
   for (const row of used) {
     ids.set(row.model, row.model);
     if (row.provider && row.provider !== "openai-compatible") ids.set(`${row.provider}/${row.model}`, row.model);

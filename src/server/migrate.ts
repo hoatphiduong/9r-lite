@@ -222,6 +222,10 @@ const MIGRATIONS: { key: string; sql: string }[] = [
     key: "008-combo-model-connections",
     sql: `ALTER TABLE combos ADD COLUMN model_connections TEXT NOT NULL DEFAULT '[]';`,
   },
+  {
+    key: "009-quota-headroom-routing",
+    sql: `ALTER TABLE settings ADD COLUMN quota_headroom INTEGER NOT NULL DEFAULT 0;`,
+  },
 ];
 
 export function runMigrations(db: Database) {

@@ -10,6 +10,7 @@ import {
   cx,
   EmptyState,
   FOCUS,
+  IconButton,
   PageHeader,
   Skeleton,
   StatusBadge,
@@ -88,6 +89,7 @@ export default function Quota() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
+  const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [claiming, setClaiming] = useState<string | null>(null);
   const [lastLoaded, setLastLoaded] = useState<number | null>(null);
   const [auto, setAuto] = useState<boolean>(() => {
@@ -145,6 +147,24 @@ export default function Quota() {
       toast.push(err instanceof ApiError ? err.message : "Quota sync failed.", "error");
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const refreshOne = async (id: string) => {
+    setRefreshingId(id);
+    try {
+      const res = await api<{ synced: number; failed: number; skipped: number }>("/api/usage/quota/refresh", {
+        method: "POST",
+        json: { id },
+      });
+      if (res.failed) toast.push("Quota sync failed.", "error");
+      else if (res.synced) toast.push("Quota synced.", "success");
+      else toast.push("This connection is paused or has no provider usage API.", "info");
+      await load(true);
+    } catch (err) {
+      toast.push(err instanceof ApiError ? err.message : "Quota sync failed.", "error");
+    } finally {
+      setRefreshingId(null);
     }
   };
 
@@ -292,10 +312,22 @@ export default function Quota() {
                       group.rows.map((item) => (
                         <tr key={item.id}>
                           <td className="px-4 py-3 pl-10">
-                            <p className="font-medium">{item.name || item.provider}</p>
-                            <p className="font-mono text-xs text-text-faint">
-                              {item.provider} · priority {item.priority}
-                            </p>
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <p className="font-medium">{item.name || item.provider}</p>
+                                <p className="font-mono text-xs text-text-faint">
+                                  {item.provider} · priority {item.priority}
+                                </p>
+                              </div>
+                              <IconButton
+                                size="sm"
+                                label={`Refresh quota for ${item.name || item.provider}`}
+                                disabled={!item.quotaSupported || !item.isActive || refreshingId === item.id}
+                                onClick={() => void refreshOne(item.id)}
+                              >
+                                <RefreshCw className={cx("size-3.5", refreshingId === item.id && "animate-spin")} />
+                              </IconButton>
+                            </div>
                           </td>
                           <td className="px-4 py-3">
                             {cooling(item) ? (

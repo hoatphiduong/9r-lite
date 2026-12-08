@@ -365,12 +365,15 @@ export async function syncConnectionQuota(conn: ConnRow): Promise<QuotaSnapshot>
     const out = await fetcher.run({ conn, data, token });
     snapshot = { windows: out.windows, plan: out.plan ?? null, fetchedAt: now, error: null };
   } catch (e) {
-    snapshot = {
-      windows: [],
-      plan: null,
-      fetchedAt: now,
-      error: e instanceof Error ? e.message.slice(0, 300) : "Quota read failed.",
-    };
+    // A failed read must not make a used-up account look healthy again: keep the
+    // last good windows and only record the error.
+    const error = e instanceof Error ? e.message.slice(0, 300) : "Quota read failed.";
+    const previous = storedQuota(conn.id);
+    snapshot = { windows: previous?.windows ?? [], plan: previous?.plan ?? null, fetchedAt: now, error };
+    if (previous) {
+      db.run("UPDATE quota_state SET error = ? WHERE connection_id = ?", [error, conn.id]);
+      return snapshot;
+    }
   }
   db.run(
     `INSERT INTO quota_state (connection_id, provider, data, fetched_at, error) VALUES (?, ?, ?, ?, ?)
@@ -386,7 +389,7 @@ export async function syncQuotas(ids?: string[]): Promise<{ synced: number; fail
   if (ids && ids.length) {
     const marks = ids.map(() => "?").join(",");
     conns = db
-      .query(`SELECT * FROM provider_connections WHERE id IN (${marks})`)
+      .query(`SELECT * FROM provider_connections WHERE id IN (${marks}) AND is_active = 1`)
       .all(...(ids as any[])) as ConnRow[];
   } else {
     conns = db.query("SELECT * FROM provider_connections WHERE is_active = 1").all() as ConnRow[];

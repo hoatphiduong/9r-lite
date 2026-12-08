@@ -1,11 +1,12 @@
 // M0 end-to-end: login → connection → key → routed chat (JSON + SSE) → usage rows.
-// Requires the server (port 20128) and mock upstream (port 20129) running.
 import { Database } from "bun:sqlite";
 import { join, resolve } from "node:path";
 
 const BASE = process.env.BASE || "http://localhost:20128";
 const PASSWORD = process.env.INITIAL_PASSWORD || "9r-demo-password";
 const DATA_DIR = resolve(process.env.DATA_DIR || "./data");
+const MOCK_BASE = process.env.MOCK_BASE || "http://127.0.0.1:20129";
+const MOCK_BASE_URL = new URL(MOCK_BASE);
 
 let failures = 0;
 function check(name: string, ok: boolean, detail?: unknown) {
@@ -53,6 +54,10 @@ check("session cookie issued", cookie.includes("9r_session="), cookie);
 
 const status = await json("/api/auth/status", { cookie });
 check("status shows authenticated", status.data?.authenticated === true, status.data);
+const updateCheck = await json("/api/settings/updates", { cookie });
+check("authenticated update check returns a defined status", ["update_available", "up_to_date", "unknown_local_build", "local_ahead", "diverged", "check_failed"].includes(updateCheck.data?.status), updateCheck.data);
+const unauthenticatedUpdateCheck = await json("/api/settings/updates");
+check("update check requires an authenticated session", unauthenticatedUpdateCheck.status === 401, unauthenticatedUpdateCheck.status);
 
 // ---------------------------------------------------------------- M3: default keys
 let defaultKey = "";
@@ -77,9 +82,18 @@ let defaultKey = "";
 
 // clean any leftovers from a previous run
 const existing = await json("/api/connections", { cookie });
+const existingCombos = await json("/api/combos", { cookie });
+for (const combo of existingCombos.data?.items ?? []) {
+  if (combo.name === "e2e-combo" || combo.name === "e2e-pinned-combo" || combo.name === "e2e-off-combo") {
+    await json(`/api/combos/${combo.id}`, { method: "DELETE", cookie });
+  }
+}
 for (const conn of existing.data?.items ?? []) {
   if (
     conn.name === "E2E mock upstream" ||
+    conn.name === "E2E hanging upstream" ||
+    conn.name === "E2E exhausted quota upstream" ||
+    conn.name === "E2E rate limited upstream" ||
     conn.name === "E2E anthropic" ||
     conn.name === "E2E sticky B" ||
     conn.name === "E2E pinned B" ||
@@ -100,20 +114,15 @@ for (const node of existingNodes.data?.items ?? []) {
     await json(`/api/nodes/${node.id}`, { method: "DELETE", cookie });
   }
 }
-const existingCombos = await json("/api/combos", { cookie });
-for (const combo of existingCombos.data?.items ?? []) {
-  if (combo.name === "e2e-combo" || combo.name === "e2e-pinned-combo") {
-    await json(`/api/combos/${combo.id}`, { method: "DELETE", cookie });
-  }
-}
 await json("/api/aliases/e2e-alias", { method: "DELETE", cookie });
+await json("/api/aliases/e2e-alias-b", { method: "DELETE", cookie });
 
 const conn = await json("/api/connections", {
   method: "POST",
   cookie,
   body: JSON.stringify({
     name: "E2E mock upstream",
-    baseUrl: "http://localhost:20129/v1",
+    baseUrl: `${MOCK_BASE}/v1`,
     apiKey: "test-key",
   }),
 });
@@ -141,6 +150,31 @@ const chat = await json("/v1/chat/completions", {
   body: JSON.stringify(chatBody),
 });
 check("chat JSON routed", chat.status === 200 && chat.data?.choices?.[0]?.message?.content === "pong", chat.data);
+
+const toolText = `${"start line\n".repeat(300)}\n\`\`\`ts\nconst preserveExact = true;\n\`\`\`\n${"end line\n".repeat(300)}`;
+const localCompression = await json("/v1/chat/completions", {
+  method: "POST",
+  headers: { authorization: `Bearer ${plaintextKey}`, "x-9r-compression": "local" },
+  body: JSON.stringify({ model: "mock-1", messages: [{ role: "tool", content: toolText }] }),
+});
+const localStats = await (await fetch(`${MOCK_BASE}/__stats`)).json() as any;
+const localToolText = localStats.lastChatBody?.messages?.[0]?.content ?? "";
+check(
+  "local compression trims prose but preserves fenced code",
+  localCompression.status === 200 && localToolText.includes("characters elided") && localToolText.includes("const preserveExact = true;") && !localToolText.includes("start line\n".repeat(300)),
+  localToolText.length
+);
+const bypassCompression = await json("/v1/chat/completions", {
+  method: "POST",
+  headers: { authorization: `Bearer ${plaintextKey}`, "x-9r-compression": "off" },
+  body: JSON.stringify({ model: "mock-1", messages: [{ role: "tool", content: "unchanged-tool-output" }] }),
+});
+const bypassStats = await (await fetch(`${MOCK_BASE}/__stats`)).json() as any;
+check(
+  "request compression off bypasses configured savers",
+  bypassCompression.status === 200 && bypassStats.lastChatBody?.messages?.[0]?.content === "unchanged-tool-output",
+  bypassStats.lastChatBody
+);
 
 const streamRes = await fetch(`${BASE}/v1/chat/completions`, {
   method: "POST",
@@ -193,6 +227,92 @@ const abortedRow = db
   .query("SELECT status FROM usage_history ORDER BY id DESC LIMIT 1")
   .get() as any;
 check("aborted stream recorded", abortedRow?.status === "aborted", abortedRow);
+
+{
+  const previewBefore = await json(`/api/routing/preview?model=${encodeURIComponent("openai-compatible/mock-1")}`, { cookie });
+  const previewsRaw = JSON.stringify(previewBefore.data);
+  check(
+    "route preview returns sanitized active candidates",
+    previewBefore.status === 200 &&
+      previewBefore.data?.candidates?.some((item: any) => item.connectionId === conn.data?.item?.id && item.reason === "eligible") &&
+      !previewsRaw.includes("test-key") && !previewsRaw.includes(MOCK_BASE_URL.host),
+    previewBefore.data
+  );
+  const beforePreview = db.query("SELECT COUNT(*) AS n FROM usage_history").get() as { n: number };
+  await json(`/api/routing/preview?model=${encodeURIComponent("openai-compatible/mock-1")}`, { cookie });
+  const afterPreview = db.query("SELECT COUNT(*) AS n FROM usage_history").get() as { n: number };
+  check("route preview makes no upstream request", beforePreview.n === afterPreview.n, { beforePreview, afterPreview });
+
+  const conns = await json("/api/connections", { cookie });
+  const mainConn = (conns.data?.items ?? []).find((item: any) => item.id === conn.data?.item?.id);
+  check("client abort does not cool the connection", !!mainConn && !mainConn.rateLimitedUntil, mainConn);
+}
+
+{
+  // Created here rather than up front so the basic routing checks above only
+  // see the healthy account.
+  const hangConn = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "E2E hanging upstream", baseUrl: `${MOCK_BASE}/hang/v1`, apiKey: "test-key" }),
+  });
+  const quotaConn = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "E2E exhausted quota upstream", baseUrl: `${MOCK_BASE}/quota/v1`, apiKey: "test-key" }),
+  });
+  const rateConn = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "E2E rate limited upstream", baseUrl: `${MOCK_BASE}/rate/v1`, apiKey: "test-key" }),
+  });
+  const send = () =>
+    json("/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${plaintextKey}` },
+      body: JSON.stringify({ model: "openai-compatible/mock-1", messages: [{ role: "user", content: "ping" }] }),
+    });
+  const setPriority = (id: string, priority: number) =>
+    json(`/api/connections/${id}`, { method: "PATCH", cookie, body: JSON.stringify({ priority }) });
+  const cooldownOf = async (id: string) => {
+    const list = await json("/api/connections", { cookie });
+    return ((list.data?.items ?? []) as any[]).find((item) => item.id === id)?.rateLimitedUntil ?? null;
+  };
+
+  await setPriority(hangConn.data.item.id, 1);
+  const timedOut = await send();
+  const hangUntil = await cooldownOf(hangConn.data.item.id);
+  check(
+    "transport timeout cools the account and falls back to a healthy sibling",
+    timedOut.status === 200 && typeof hangUntil === "number" && hangUntil - Date.now() > 20_000,
+    { status: timedOut.status, hangUntil }
+  );
+  await setPriority(hangConn.data.item.id, 999);
+
+  await setPriority(rateConn.data.item.id, 1);
+  const rateLimited = await send();
+  const rateUntil = await cooldownOf(rateConn.data.item.id);
+  check(
+    "generic 429 keeps the retry-after cooldown",
+    rateLimited.status === 200 && typeof rateUntil === "number" && rateUntil - Date.now() < 10_000,
+    { status: rateLimited.status, rateUntil }
+  );
+  await setPriority(rateConn.data.item.id, 999);
+
+  await setPriority(quotaConn.data.item.id, 1);
+  const quotaLimited = await send();
+  const quotaUntil = await cooldownOf(quotaConn.data.item.id);
+  check(
+    "explicit quota exhaustion gets the longer bounded cooldown",
+    quotaLimited.status === 200 && typeof quotaUntil === "number" && quotaUntil - Date.now() > 10 * 60_000,
+    { status: quotaLimited.status, quotaUntil }
+  );
+  await setPriority(quotaConn.data.item.id, 999);
+
+  for (const item of [hangConn, quotaConn, rateConn]) {
+    if (item.data?.item?.id) await json(`/api/connections/${item.data.item.id}`, { method: "DELETE", cookie });
+  }
+}
 
 {
   const viaDefault = await json("/v1/chat/completions", {
@@ -263,7 +383,7 @@ const anth = await json("/api/connections", {
   body: JSON.stringify({
     provider: "anthropic",
     name: "E2E anthropic",
-    baseUrl: "http://localhost:20129/v1/messages",
+    baseUrl: `${MOCK_BASE}/v1/messages`,
     apiKey: "test-key",
   }),
 });
@@ -310,6 +430,24 @@ let failNodeId = "";
   });
   check("alias saved", put.status === 200 && put.data?.item?.target === "openai-compatible/mock-1", put.data);
 
+  const cycleB = await json("/api/aliases/e2e-alias-b", {
+    method: "PUT",
+    cookie,
+    body: JSON.stringify({ target: "e2e-alias" }),
+  });
+  const cycleA = await json("/api/aliases/e2e-alias", {
+    method: "PUT",
+    cookie,
+    body: JSON.stringify({ target: "e2e-alias-b" }),
+  });
+  const aliasList = await json("/api/aliases", { cookie });
+  const aliasRow = (aliasList.data?.items ?? []).find((r: any) => r.alias === "e2e-alias");
+  check(
+    "alias cycles are rejected without changing the alias",
+    cycleB.status === 200 && cycleA.status === 400 && aliasRow?.target === "openai-compatible/mock-1",
+    { cycleB: cycleB.status, cycleA: cycleA.status, alias: aliasRow }
+  );
+
   const viaAlias = await json("/v1/chat/completions", {
     method: "POST",
     headers: { authorization: `Bearer ${plaintextKey}` },
@@ -320,7 +458,7 @@ let failNodeId = "";
   const failNode = await json("/api/nodes", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ type: "openai", name: "E2E fail node", prefix: "e2efail", baseUrl: "http://localhost:20129/v1", apiKey: "bad-key" }),
+    body: JSON.stringify({ type: "openai", name: "E2E fail node", prefix: "e2efail", baseUrl: `${MOCK_BASE}/v1`, apiKey: "bad-key" }),
   });
   check("failing node created", failNode.status === 201, failNode.data);
   failNodeId = failNode.data?.item?.id ?? "";
@@ -333,6 +471,20 @@ let failNodeId = "";
   check("combo created", combo.status === 201, combo.data);
   comboId = combo.data?.item?.id ?? "";
 
+  const badPatch = await json(`/api/combos/${comboId}`, {
+    method: "PATCH",
+    cookie,
+    body: JSON.stringify({ name: "e2e-renamed", strategy: "fusion" }),
+  });
+  const comboAfterBadPatch = await json(`/api/combos/${comboId}`, { cookie });
+  check(
+    "unsupported combo strategy PATCH applies nothing",
+    badPatch.status === 400 &&
+      comboAfterBadPatch.data?.item?.name === "e2e-combo" &&
+      comboAfterBadPatch.data?.item?.strategy === "fallback",
+    { status: badPatch.status, item: comboAfterBadPatch.data?.item }
+  );
+
   const viaCombo = await json("/v1/chat/completions", {
     method: "POST",
     headers: { authorization: `Bearer ${plaintextKey}` },
@@ -340,10 +492,50 @@ let failNodeId = "";
   });
   check("combo falls through to a working model", viaCombo.status === 200 && viaCombo.data?.choices?.[0]?.message?.content === "pong", viaCombo.data);
 
+  const profilePresets = await json("/api/combos/presets", { cookie });
+  const codingPreset = profilePresets.data?.items?.find((item: any) => item.name === "auto/coding");
+  const cheapPreset = profilePresets.data?.items?.find((item: any) => item.name === "auto/cheap");
+  check("agent routing presets expose coding and cheap profiles", profilePresets.status === 200 && codingPreset?.strategy === "fallback" && cheapPreset?.strategy === "smart", profilePresets.data?.items);
+
+  const smartCombo = await json("/api/combos", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({
+      name: "e2e-smart",
+      strategy: "smart",
+      models: ["openai-compatible/gpt-5.5", "openai-compatible/gpt-5.4-mini", "openai-compatible/unknown-e2e-model"],
+    }),
+  });
+  const smartComboId = smartCombo.data?.item?.id ?? "";
+  const smartPreview = await json("/api/routing/preview?model=e2e-smart", { cookie });
+  const previewModels = (smartPreview.data?.candidates ?? []).map((item: any) => `${item.provider}/${item.model}`);
+  check(
+    "smart profile preview sorts known prices first and unknown prices last",
+    smartCombo.status === 201 && previewModels[0] === "openai-compatible/gpt-5.4-mini" && previewModels.at(-1) === "openai-compatible/unknown-e2e-model",
+    previewModels
+  );
+  await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "e2e-smart", messages: [{ role: "user", content: "ping" }] }),
+  });
+  const smartStats = await (await fetch(`${MOCK_BASE}/__stats`)).json() as any;
+  check("smart profile dispatch uses the same first target as preview", smartStats.lastChatBody?.model === "gpt-5.4-mini", smartStats.lastChatBody?.model);
+  await json("/api/pricing", {
+    method: "PUT",
+    cookie,
+    body: JSON.stringify({ provider: "openai-compatible", model: "gpt-5.5", inputMicroPerMtok: 0, outputMicroPerMtok: 0 }),
+  });
+  const overridePreview = await json("/api/routing/preview?model=e2e-smart", { cookie });
+  const overrideModels = (overridePreview.data?.candidates ?? []).map((item: any) => `${item.provider}/${item.model}`);
+  check("smart profile honors explicit pricing overrides", overrideModels[0] === "openai-compatible/gpt-5.5", overrideModels);
+  await json("/api/pricing/openai-compatible/gpt-5.5", { method: "DELETE", cookie });
+  await json(`/api/combos/${smartComboId}`, { method: "DELETE", cookie });
+
   const pinnedConnection = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "E2E pinned B", baseUrl: "http://localhost:20129/v1", apiKey: "test-key" }),
+    body: JSON.stringify({ name: "E2E pinned B", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key" }),
   });
   const pinnedConnectionId = pinnedConnection.data?.item?.id as string;
   const pinnedCombo = await json("/api/combos", {
@@ -364,6 +556,12 @@ let failNodeId = "";
   });
   const pinnedUsage = db.query("SELECT connection_id FROM usage_history WHERE model = 'mock-1' ORDER BY id DESC LIMIT 1").get() as { connection_id: string } | null;
   check("pinned combo uses only its selected connection", pinnedRequest.status === 200 && pinnedUsage?.connection_id === pinnedConnectionId, { status: pinnedRequest.status, pinnedUsage, pinnedConnectionId });
+  const pinnedDelete = await json(`/api/connections/${pinnedConnectionId}`, { method: "DELETE", cookie });
+  check(
+    "pinned connection cannot be deleted",
+    pinnedDelete.status === 409 && pinnedDelete.data?.error === "in_use",
+    pinnedDelete.data
+  );
   await json(`/api/combos/${pinnedCombo.data?.item?.id}`, { method: "DELETE", cookie });
   await json(`/api/connections/${pinnedConnectionId}`, { method: "DELETE", cookie });
 
@@ -437,7 +635,7 @@ let codexChats = 0;
   const redirectTo = authorize.headers.get("location") ?? "";
   check(
     "mock authorize redirects to the app callback",
-    authorize.status === 302 && redirectTo.startsWith("http://127.0.0.1:20243/api/oauth/codex/callback"),
+    authorize.status === 302 && redirectTo.startsWith(`${new URL(BASE).origin}/api/oauth/codex/callback`),
     { status: authorize.status, redirectTo }
   );
   const callback = await fetch(redirectTo, { redirect: "manual" });
@@ -770,11 +968,17 @@ let codexChats = 0;
     body: JSON.stringify({ stickyLimit: 2, evenUsage: false }),
   });
   check("sticky limit saved", limit.data?.stickyLimit === 2 && limit.data?.evenUsage === false, limit.data);
+  {
+    // Earlier successful requests left sticky counters behind; start clean.
+    const rw = new Database(join(DATA_DIR, "9r-lite.sqlite"));
+    rw.run("DELETE FROM sticky_state WHERE provider = 'openai-compatible' AND model = 'mock-1'");
+    rw.close();
+  }
 
   const second = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "E2E sticky B", baseUrl: "http://localhost:20129/v1", apiKey: "test-key" }),
+    body: JSON.stringify({ name: "E2E sticky B", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key" }),
   });
   const secondId = second.data?.item?.id ?? "";
   check("second openai-compatible connection added", second.status === 201 && !!secondId, second.data);
@@ -852,13 +1056,29 @@ let restrictedKeyId = "";
     body: JSON.stringify({ model: "openai-compatible/mock-1", messages: [{ role: "user", content: "ping" }] }),
   });
   check("allowlist patch opens the model", allowed.status === 200 && allowed.data?.choices?.[0]?.message?.content === "pong", allowed.data);
+
+  await json(`/api/keys/${restrictedKeyId}`, {
+    method: "PATCH",
+    cookie,
+    body: JSON.stringify({ accessAllow: ["openai-compatible/mock-1"] }),
+  });
+  const partiallyAllowedCombo = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${rk}` },
+    body: JSON.stringify({ model: "e2e-combo", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "allowlist rejects combos containing a disallowed target",
+    partiallyAllowedCombo.status === 403 && partiallyAllowedCombo.data?.error?.code === "model_not_allowed",
+    partiallyAllowedCombo.data
+  );
 }
 
 // ---------------------------------------------------------------- M1: custom node
 const node = await json("/api/nodes", {
   method: "POST",
   cookie,
-  body: JSON.stringify({ type: "openai", name: "E2E node", prefix: "e2enode", baseUrl: "http://localhost:20129/v1", apiKey: "test-key" }),
+  body: JSON.stringify({ type: "openai", name: "E2E node", prefix: "e2enode", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key" }),
 });
 check("node created", node.status === 201, node.data);
 {
@@ -912,7 +1132,7 @@ check("node created", node.status === 201, node.data);
     detail.status === 200 &&
       attempts.length >= 1 &&
       typeof attempts[0]?.data?.url === "string" &&
-      attempts[0].data.url.includes("20129"),
+      attempts[0].data.url.includes(MOCK_BASE_URL.host),
     detail.data
   );
   const failed = db.query("SELECT COUNT(*) AS n FROM request_details WHERE status = 'error'").get() as any;
@@ -1138,7 +1358,7 @@ check("node created", node.status === 201, node.data);
   const created = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "Sync test", baseUrl: "http://localhost:20129/v1", apiKey: "test-key" }),
+    body: JSON.stringify({ name: "Sync test", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key" }),
   });
   const id = created.data?.item?.id ?? "";
   const models = await json(`/api/connections/${id}/models`, { cookie });
@@ -1159,7 +1379,7 @@ check("node created", node.status === 201, node.data);
   const badConn = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "Sync fail", baseUrl: "http://localhost:20129/v1", apiKey: "bad-key" }),
+    body: JSON.stringify({ name: "Sync fail", baseUrl: `${MOCK_BASE}/v1`, apiKey: "bad-key" }),
   });
   const badModels = await json(`/api/connections/${badConn.data?.item?.id}/models`, { cookie });
   check(
@@ -1177,7 +1397,7 @@ check("node created", node.status === 201, node.data);
   const created = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "Picker test", baseUrl: "http://localhost:20129/v1", apiKey: "test-key" }),
+    body: JSON.stringify({ name: "Picker test", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key" }),
   });
   const id = created.data?.item?.id ?? "";
   check("picker connection added", created.status === 201 && !!id, created.data);
@@ -1206,7 +1426,7 @@ check("node created", node.status === 201, node.data);
   const bad = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "Picker fail", baseUrl: "http://localhost:20129/v1", apiKey: "bad-key" }),
+    body: JSON.stringify({ name: "Picker fail", baseUrl: `${MOCK_BASE}/v1`, apiKey: "bad-key" }),
   });
   const badId = bad.data?.item?.id ?? "";
   const badTest = await json(`/api/connections/${badId}/test`, { method: "POST", cookie });
@@ -1228,7 +1448,7 @@ check("node created", node.status === 201, node.data);
     const res = await json("/api/connections", {
       method: "POST",
       cookie,
-      body: JSON.stringify({ name, baseUrl: "http://localhost:20129/v1", apiKey: "test-key" }),
+      body: JSON.stringify({ name, baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key" }),
     });
     return res.data?.item?.id ?? "";
   };
@@ -1316,6 +1536,99 @@ check("node created", node.status === 201, node.data);
   rw.close();
 }
 
+// ---------------------------------------------------------------- M4: quota-headroom ordering
+{
+  const settings = await json("/api/settings", { cookie });
+  const connList = await json("/api/connections", { cookie });
+  const previouslyActive = ((connList.data?.items ?? []) as any[])
+    .filter((item) => item.provider === "openai-compatible" && item.isActive)
+    .map((item) => item.id as string);
+  for (const id of previouslyActive) {
+    await json(`/api/connections/${id}`, { method: "PATCH", cookie, body: JSON.stringify({ isActive: false }) });
+  }
+  const add = async (name: string, priority: number) => {
+    const res = await json("/api/connections", {
+      method: "POST",
+      cookie,
+      body: JSON.stringify({ name, baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key", priority }),
+    });
+    const id = res.data?.item?.id as string;
+    await json(`/api/connections/${id}`, { method: "PATCH", cookie, body: JSON.stringify({ priority }) });
+    return id;
+  };
+  const quotaA = await add("Quota headroom A", 1);
+  const quotaB = await add("Quota headroom B", 2);
+  const quotaC = await add("Quota headroom C", 3);
+  check("quota headroom test accounts added", !!quotaA && !!quotaB && !!quotaC, { quotaA, quotaB, quotaC });
+
+  const rw = new Database(join(DATA_DIR, "9r-lite.sqlite"));
+  const putQuota = (id: string, usedPercent: number, fetchedAt = Date.now(), resetsAt: number | null = Date.now() + 3_600_000) =>
+    rw.run(
+      `INSERT INTO quota_state (connection_id, provider, data, fetched_at, error)
+       VALUES (?, 'openai-compatible', ?, ?, NULL)
+       ON CONFLICT(connection_id) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at, error = NULL`,
+      [id, JSON.stringify({ windows: [{ id: "day", label: "Day", usedPercent, resetsAt }] }), fetchedAt]
+    );
+  const previewIds = async () => {
+    const res = await json(`/api/routing/preview?model=${encodeURIComponent("openai-compatible/mock-1")}`, { cookie });
+    return ((res.data?.candidates ?? []) as any[])
+      .filter((item) => item.provider === "openai-compatible")
+      .map((item) => item.connectionId as string);
+  };
+
+  await json("/api/settings", { method: "PATCH", cookie, body: JSON.stringify({ quotaHeadroom: true, evenUsage: false }) });
+  putQuota(quotaA, 80);
+  putQuota(quotaB, 20);
+  const byHeadroom = await previewIds();
+  check("quota headroom orders fresh snapshots above configured priority", byHeadroom[0] === quotaB && byHeadroom[1] === quotaA, byHeadroom);
+
+  const beforeChat = db.query("SELECT COALESCE(MAX(id), 0) AS maxId FROM usage_history").get() as { maxId: number };
+  const chatRes = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "openai-compatible/mock-1", messages: [{ role: "user", content: "ping" }] }),
+  });
+  await Bun.sleep(200);
+  const served = db
+    .query("SELECT connection_id FROM usage_history WHERE id > ? ORDER BY id ASC LIMIT 1")
+    .get(beforeChat.maxId) as { connection_id: string | null } | null;
+  check("dispatch follows the previewed quota-headroom order", chatRes.status === 200 && served?.connection_id === quotaB, { status: chatRes.status, served });
+
+  putQuota(quotaA, 50);
+  putQuota(quotaB, 50);
+  const tied = await previewIds();
+  check("quota headroom ties preserve configured priority", tied[0] === quotaA && tied[1] === quotaB, tied);
+
+  putQuota(quotaA, 100, Date.now(), Date.now() - 1_000);
+  putQuota(quotaB, 80);
+  const resetExpired = await previewIds();
+  check("reset-expired quota windows stay neutral", resetExpired[0] === quotaA && resetExpired[1] === quotaB, resetExpired);
+
+  putQuota(quotaA, 80, Date.now() - 3 * 60 * 60_000);
+  putQuota(quotaB, 80);
+  const stale = await previewIds();
+  check("stale quota snapshots stay neutral", stale[0] === quotaA && stale[1] === quotaB, stale);
+
+  rw.run("DELETE FROM quota_state WHERE connection_id IN (?, ?, ?)", [quotaA, quotaB, quotaC]);
+  const unknown = await previewIds();
+  check("unknown quota preserves configured priority", unknown[0] === quotaA && unknown[1] === quotaB && unknown[2] === quotaC, unknown);
+
+  for (const id of [quotaA, quotaB, quotaC]) await json(`/api/connections/${id}`, { method: "DELETE", cookie });
+  for (const id of previouslyActive) {
+    await json(`/api/connections/${id}`, { method: "PATCH", cookie, body: JSON.stringify({ isActive: true }) });
+  }
+  await json("/api/settings", {
+    method: "PATCH",
+    cookie,
+    body: JSON.stringify({
+      quotaHeadroom: settings.data?.quotaHeadroom ?? false,
+      evenUsage: settings.data?.evenUsage ?? true,
+      stickyLimit: settings.data?.stickyLimit ?? 3,
+    }),
+  });
+  rw.close();
+}
+
 // ---------------------------------------------------------------- M4: CLI token import
 {
   const scan = await json("/api/import/scan", { cookie });
@@ -1370,7 +1683,11 @@ check("node created", node.status === 201, node.data);
 
 // ---------------------------------------------------------------- M1: backup + import round trip
 {
-  const backup = await fetch(`${BASE}/api/settings/db/backup`, { headers: { cookie } });
+  const backup = await fetch(`${BASE}/api/settings/db/backup`, {
+    method: "POST",
+    headers: { cookie, "content-type": "application/json" },
+    body: JSON.stringify({ password: PASSWORD }),
+  });
   const bytes = new Uint8Array(await backup.arrayBuffer());
   check(
     "backup download",
@@ -1381,6 +1698,7 @@ check("node created", node.status === 201, node.data);
   const form = new FormData();
   form.set("file", new File([bytes], "e2e-backup.sqlite", { type: "application/vnd.sqlite3" }));
   form.set("confirm", "replace");
+  form.set("password", PASSWORD);
   const imported = await fetch(`${BASE}/api/settings/db/import`, { method: "POST", headers: { cookie }, body: form });
   const importedJson = (await imported.json().catch(() => null)) as any;
   check(
@@ -1393,7 +1711,9 @@ check("node created", node.status === 201, node.data);
   check("session survives import", after.data?.authenticated === true, after.data);
 }
 
-// cleanup e2e artifacts
+// cleanup e2e artifacts (combos first: a pinned connection cannot be deleted)
+if (comboId) await json(`/api/combos/${comboId}`, { method: "DELETE", cookie });
+if (offComboId) await json(`/api/combos/${offComboId}`, { method: "DELETE", cookie });
 await json(`/api/connections/${conn.data.item.id}`, { method: "DELETE", cookie });
 const leftoverConns = await json("/api/connections", { cookie });
 for (const leftover of leftoverConns.data?.items ?? []) {
@@ -1406,9 +1726,8 @@ if (restrictedKeyId) await json(`/api/keys/${restrictedKeyId}`, { method: "DELET
 if (anth.data?.item?.id) await json(`/api/connections/${anth.data.item.id}`, { method: "DELETE", cookie });
 if (node.data?.item?.id) await json(`/api/nodes/${node.data.item.id}`, { method: "DELETE", cookie });
 if (failNodeId) await json(`/api/nodes/${failNodeId}`, { method: "DELETE", cookie });
-if (comboId) await json(`/api/combos/${comboId}`, { method: "DELETE", cookie });
-if (offComboId) await json(`/api/combos/${offComboId}`, { method: "DELETE", cookie });
 await json("/api/aliases/e2e-alias", { method: "DELETE", cookie });
+await json("/api/aliases/e2e-alias-b", { method: "DELETE", cookie });
 
 console.log(failures === 0 ? "\nE2E PASS" : `\nE2E FAIL (${failures})`);
 process.exit(failures === 0 ? 0 : 1);

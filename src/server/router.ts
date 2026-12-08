@@ -5,6 +5,7 @@
 
 import { db } from "./db";
 import { getProvider, isExecutable, PROVIDERS } from "./providers/registry";
+import { effectivePricing } from "./pricing";
 
 export type NodeRow = {
   id: string;
@@ -34,11 +35,32 @@ export type ConnRow = {
 export type Plan = {
   requestedModel: string;
   combo: string | null;
-  strategy: "fallback" | "roundrobin";
+  strategy: "fallback" | "roundrobin" | "smart";
   targets: { provider: string; model: string; connectionId?: string }[];
 };
 
+export type RouteCandidate = {
+  provider: string;
+  model: string;
+  connectionId: string | null;
+  connectionLabel: string | null;
+  reason: "eligible" | "paused" | "cooling_down" | "quota_exhausted" | "pinned" | "executor_unavailable";
+};
+
 const roundRobinCursor = new Map<string, number>();
+
+function stablePriceSort<T extends { provider: string; model: string }>(targets: T[]): T[] {
+  return targets
+    .map((target, index) => ({ target, index, pricing: effectivePricing(target.provider, target.model) }))
+    .sort((a, b) => {
+      if (a.pricing.known !== b.pricing.known) return a.pricing.known ? -1 : 1;
+      if (!a.pricing.known) return a.index - b.index;
+      const costA = a.pricing.price.input + a.pricing.price.output;
+      const costB = b.pricing.price.input + b.pricing.price.output;
+      return costA - costB || a.index - b.index;
+    })
+    .map(({ target }) => target);
+}
 
 function getAlias(model: string): string | null {
   const row = db.query("SELECT target FROM aliases WHERE alias = ?").get(model) as { target: string } | null;
@@ -73,12 +95,16 @@ function resourcesFor(providerId: string) {
 }
 
 /** Resolve one model reference into ordered targets (a combo expands to its models). */
-export function resolveModel(model: string, depth = 0): { combo: string | null; strategy: Plan["strategy"]; targets: { provider: string; model: string; connectionId?: string }[] } {
+export function resolveModel(
+  model: string,
+  depth = 0,
+  advanceRoundRobin = true
+): { combo: string | null; strategy: Plan["strategy"]; targets: { provider: string; model: string; connectionId?: string }[] } {
   if (depth > 3) return { combo: null, strategy: "fallback", targets: [] };
 
   const aliasTarget = getAlias(model);
   if (aliasTarget && aliasTarget !== model) {
-    const inner = resolveModel(aliasTarget, depth + 1);
+    const inner = resolveModel(aliasTarget, depth + 1, advanceRoundRobin);
     return { ...inner, combo: inner.combo };
   }
 
@@ -88,16 +114,20 @@ export function resolveModel(model: string, depth = 0): { combo: string | null; 
     let modelConnections: (string | null)[] = [];
     try {
       models = JSON.parse(combo.models);
-      modelConnections = JSON.parse(combo.model_connections ?? "[]");
     } catch {
       models = [];
+    }
+    try {
+      modelConnections = JSON.parse(combo.model_connections ?? "[]");
+    } catch {
       modelConnections = [];
     }
-    const strategy = combo.strategy === "roundrobin" ? "roundrobin" : "fallback";
+    const strategy = combo.strategy === "roundrobin" || combo.strategy === "smart" ? combo.strategy : "fallback";
     const targets: { provider: string; model: string; connectionId?: string }[] = [];
     for (const [index, inner] of models.entries()) {
-      const resolved = resolveModel(inner, depth + 1);
-      for (const t of resolved.targets) {
+      const resolved = resolveModel(inner, depth + 1, advanceRoundRobin);
+      const innerTargets = resolved.strategy === "smart" ? stablePriceSort(resolved.targets) : resolved.targets;
+      for (const t of innerTargets) {
         const connectionId = t.provider === "openai-compatible" && typeof modelConnections[index] === "string"
           ? modelConnections[index]!
           : t.connectionId;
@@ -108,9 +138,12 @@ export function resolveModel(model: string, depth = 0): { combo: string | null; 
     }
     if (strategy === "roundrobin" && targets.length > 1) {
       const cursor = (roundRobinCursor.get(combo.name) ?? 0) % targets.length;
-      roundRobinCursor.set(combo.name, cursor + 1);
+      if (advanceRoundRobin) roundRobinCursor.set(combo.name, cursor + 1);
       const rotated = [...targets.slice(cursor), ...targets.slice(0, cursor)];
       return { combo: combo.name, strategy, targets: rotated };
+    }
+    if (strategy === "smart") {
+      return { combo: combo.name, strategy, targets: stablePriceSort(targets) };
     }
     return { combo: combo.name, strategy, targets };
   }
@@ -123,7 +156,7 @@ export function resolveModel(model: string, depth = 0): { combo: string | null; 
     if (parsed.provider.startsWith("node:")) {
       return { combo: null, strategy: "fallback", targets: [parsed] };
     }
-    const node = db.query("SELECT prefix FROM provider_nodes WHERE prefix = ?").get(parsed.provider);
+    const node = db.query("SELECT prefix FROM provider_nodes WHERE prefix = ? AND is_active = 1").get(parsed.provider);
     if (node) {
       return { combo: null, strategy: "fallback", targets: [{ provider: `node:${parsed.provider}`, model: parsed.model }] };
     }
@@ -158,6 +191,11 @@ export function planFor(model: string): Plan {
   return { requestedModel: model, combo: resolved.combo, strategy: resolved.strategy, targets: resolved.targets };
 }
 
+export function previewPlanFor(model: string): Plan {
+  const resolved = resolveModel(model, 0, false);
+  return { requestedModel: model, combo: resolved.combo, strategy: resolved.strategy, targets: resolved.targets };
+}
+
 export function connectionsFor(providerId: string): ConnRow[] {
   if (providerId === "openai-compatible") {
     return db
@@ -188,8 +226,18 @@ function evenUsageEnabled(): boolean {
   return !!row?.even_usage;
 }
 
+let todayCache: { day: number; at: number; value: Map<string, { tokens: number; requests: number }> } | null = null;
+const TODAY_CACHE_MS = 5000;
+
+export function invalidateTodayUsage() {
+  todayCache = null;
+}
+
 function todayUsage(): Map<string, { tokens: number; requests: number }> {
   const dayStart = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+  if (todayCache && todayCache.day === dayStart && Date.now() - todayCache.at < TODAY_CACHE_MS) {
+    return todayCache.value;
+  }
   const rows = db
     .query(
       `SELECT connection_id AS id, COUNT(*) AS requests,
@@ -201,6 +249,7 @@ function todayUsage(): Map<string, { tokens: number; requests: number }> {
     .all(dayStart) as { id: string; requests: number; tokens: number }[];
   const map = new Map<string, { tokens: number; requests: number }>();
   for (const row of rows) map.set(row.id, { tokens: Number(row.tokens) || 0, requests: Number(row.requests) || 0 });
+  todayCache = { day: dayStart, at: Date.now(), value: map };
   return map;
 }
 
@@ -215,7 +264,58 @@ export function quotaExhausted(connId: string, now = Date.now()): boolean {
   } catch {
     return false;
   }
-  return windows.some((w) => Number(w.usedPercent) >= 100 && typeof w.resetsAt === "number" && w.resetsAt > now);
+  // A window with no reset time is treated as used up until the next snapshot
+  // shows it below 100%, rather than sending requests into a known-empty quota.
+  return windows.some(
+    (w) => Number(w.usedPercent) >= 100 && (w.resetsAt == null || (typeof w.resetsAt === "number" && w.resetsAt > now))
+  );
+}
+
+function quotaHeadroomEnabled(): boolean {
+  const row = db.query("SELECT quota_headroom FROM settings WHERE id = 1").get() as { quota_headroom: number } | null;
+  return !!row?.quota_headroom;
+}
+
+const QUOTA_SNAPSHOT_TTL_MS = 2 * 60 * 60_000;
+
+/** Remaining percent in the most-consumed unexpired window, or null when unknown/stale. */
+function quotaHeadroom(connId: string, now: number): number | null {
+  const row = db
+    .query("SELECT data, fetched_at FROM quota_state WHERE connection_id = ?")
+    .get(connId) as { data: string; fetched_at: number } | null;
+  if (!row || !Number.isFinite(row.fetched_at) || now - row.fetched_at > QUOTA_SNAPSHOT_TTL_MS) return null;
+  let windows: { usedPercent?: number; resetsAt?: number | null }[] = [];
+  try {
+    const parsed = JSON.parse(row.data ?? "{}");
+    windows = Array.isArray(parsed.windows) ? parsed.windows : [];
+  } catch {
+    return null;
+  }
+  const unexpired = windows.filter(
+    (w) => w.resetsAt == null || (typeof w.resetsAt === "number" && w.resetsAt > now)
+  );
+  const used = unexpired
+    .map((w) => Number(w.usedPercent))
+    .filter((value) => Number.isFinite(value) && value >= 0 && value <= 100);
+  if (used.length === 0) return null;
+  return 100 - Math.max(...used);
+}
+
+// Connections with a known score are ranked among the positions they already
+// occupy; unknown or stale snapshots stay put instead of being treated as empty.
+function quotaHeadroomOrder(conns: ConnRow[], now = Date.now()): ConnRow[] {
+  const scored = conns
+    .map((conn, index) => ({ conn, index, headroom: quotaHeadroom(conn.id, now) }))
+    .filter((entry): entry is { conn: ConnRow; index: number; headroom: number } => entry.headroom !== null);
+  if (scored.length < 2) return conns;
+  const ranked = [...scored].sort((a, b) => b.headroom - a.headroom || a.index - b.index);
+  const result = [...conns];
+  [...scored]
+    .sort((a, b) => a.index - b.index)
+    .forEach((slot, index) => {
+      result[slot.index] = ranked[index].conn;
+    });
+  return result;
 }
 
 // ---------------------------------------------------------------- sticky rotation
@@ -233,6 +333,7 @@ function stickyLimit(): number {
 /** Reorder connections so the least-burned account (even usage) or the sticky account is tried first. */
 export function orderedConnections(provider: string, model: string, conns: ConnRow[]): ConnRow[] {
   if (conns.length < 2) return conns;
+  if (quotaHeadroomEnabled()) return quotaHeadroomOrder(conns);
   if (evenUsageEnabled()) {
     const usage = todayUsage();
     const weight = (c: ConnRow) => usage.get(c.id) ?? { tokens: 0, requests: 0 };
@@ -283,7 +384,9 @@ export function availableNow(conn: ConnRow, now = Date.now()): boolean {
 }
 
 export function markCooldown(connId: string, ms: number, reason: string) {
-  db.run("UPDATE provider_connections SET rate_limited_until = ?, last_error = ?, test_status = 'failed', updated_at = ? WHERE id = ?", [
+  // A cooldown is not a probe failure: test_status stays untouched so the
+  // account keeps appearing in model pickers while it rests.
+  db.run("UPDATE provider_connections SET rate_limited_until = ?, last_error = ?, updated_at = ? WHERE id = ?", [
     Date.now() + ms,
     reason.slice(0, 300),
     Date.now(),
@@ -292,6 +395,8 @@ export function markCooldown(connId: string, ms: number, reason: string) {
 }
 
 export function clearCooldown(connId: string) {
+  // A completed request is proof the account works, so it also clears a stale
+  // probe failure.
   db.run("UPDATE provider_connections SET rate_limited_until = NULL, last_error = NULL, test_status = 'ok', updated_at = ? WHERE id = ?", [
     Date.now(),
     connId,
@@ -302,10 +407,42 @@ export function shouldFallback(status: number): boolean {
   return status === 401 || status === 402 || status === 403 || status === 429 || status >= 500;
 }
 
-export function cooldownFor(status: number, retryAfterHeader?: string | null): number {
+export const TRANSPORT_COOLDOWN_MS = 30_000;
+const QUOTA_EXHAUSTION_COOLDOWN_MS = 60 * 60_000;
+
+const QUOTA_EXHAUSTION_PATTERNS = [
+  /insufficient[_\s-]?quota/i,
+  /exceeded your current quota/i,
+  /\bout of (?:credits?|quota)\b/i,
+  /\b(?:quota|credits?) (?:is |are )?(?:exhausted|depleted)\b/i,
+  /\b(?:no|without) (?:available )?(?:credits?|quota)\b/i,
+  /\bno (?:available )?resource packages?\b/i,
+  /\bresource packages?\b[\s\S]{0,80}\b(?:exhausted|depleted|insufficient|not available|used up)\b/i,
+  /余额不足/,
+  /额度已用尽/,
+  /免费额度已用完/,
+  /无可用资源包/,
+  /资源包[\s\S]{0,20}(?:用尽|耗尽|不足|已用完)/,
+];
+
+/** Only an explicit credit/quota signal; generic 429 text stays a rate limit. */
+export function isExplicitQuotaExhaustion(status: number, text: unknown): boolean {
+  if (status !== 402 && status !== 429) return false;
+  const body = typeof text === "string" ? text : "";
+  return QUOTA_EXHAUSTION_PATTERNS.some((pattern) => pattern.test(body));
+}
+
+export function cooldownFor(status: number, retryAfterHeader?: string | null, body?: string | null): number {
+  if (isExplicitQuotaExhaustion(status, body)) return QUOTA_EXHAUSTION_COOLDOWN_MS;
   if (status === 429) {
-    const seconds = Number(retryAfterHeader);
-    if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, 10 * 60_000);
+    const retryAfter = retryAfterHeader?.trim();
+    if (retryAfter && /^\d+(?:\.\d+)?$/.test(retryAfter)) {
+      const seconds = Number(retryAfter);
+      if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, 10 * 60_000);
+    } else if (retryAfter) {
+      const retryAt = Date.parse(retryAfter);
+      if (Number.isFinite(retryAt) && retryAt > Date.now()) return Math.min(retryAt - Date.now(), 10 * 60_000);
+    }
     return 60_000;
   }
   if (status === 401 || status === 403) return 5 * 60_000;
@@ -320,4 +457,74 @@ export function executableTargets(plan: Plan): Plan["targets"] {
     const def = getProvider(t.provider);
     return !!def && isExecutable(def);
   });
+}
+
+function modelDisabled(provider: string, model: string): boolean {
+  const row = db
+    .query("SELECT disabled FROM model_states WHERE provider = ? AND model = ?")
+    .get(provider, model) as { disabled: number } | null;
+  return !!row?.disabled;
+}
+
+/**
+ * The same targets and connection order dispatch would use, with a bounded
+ * reason per candidate. Read-only: no upstream call and no round-robin advance.
+ */
+export function previewRoute(model: string): { plan: Plan; candidates: RouteCandidate[] } {
+  const plan = previewPlanFor(model);
+  const executable = new Set(executableTargets(plan));
+  const candidates: RouteCandidate[] = [];
+  const seen = new Set<string>();
+
+  const push = (target: Plan["targets"][number], conn: ConnRow | null, reason: RouteCandidate["reason"]) => {
+    const connectionId = conn?.id ?? target.connectionId ?? null;
+    const key = `${target.provider}|${target.model}|${connectionId ?? ""}`;
+    if (conn && seen.has(key)) return;
+    if (conn) seen.add(key);
+    candidates.push({
+      provider: target.provider,
+      model: target.model,
+      connectionId,
+      connectionLabel: conn?.name?.trim() || null,
+      reason,
+    });
+  };
+
+  for (const target of plan.targets) {
+    const disabled = modelDisabled(target.provider, target.model);
+    if (target.provider.startsWith("node:")) {
+      const prefix = target.provider.slice(5);
+      push(target, null, nodeFor(prefix) ? (disabled ? "paused" : "eligible") : "executor_unavailable");
+      continue;
+    }
+    if (!executable.has(target)) {
+      push(target, null, "executor_unavailable");
+      continue;
+    }
+    const providerConnections = connectionsFor(target.provider);
+    const conns = target.connectionId
+      ? target.provider === "openai-compatible"
+        ? providerConnections.filter((conn) => conn.id === target.connectionId)
+        : []
+      : providerConnections;
+    if (conns.length === 0) {
+      push(target, null, "paused");
+      continue;
+    }
+    const ordered = target.connectionId ? conns : orderedConnections(target.provider, target.model, conns);
+    for (const conn of ordered) {
+      const reason: RouteCandidate["reason"] = disabled
+        ? "paused"
+        : !availableNow(conn)
+          ? "cooling_down"
+          : quotaExhausted(conn.id)
+            ? "quota_exhausted"
+            : target.connectionId
+              ? "pinned"
+              : "eligible";
+      push(target, conn, reason);
+    }
+  }
+
+  return { plan, candidates };
 }

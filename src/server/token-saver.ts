@@ -3,17 +3,9 @@
 // Client bypass: header X-9r-Token-Saver: off
 
 import { getSettings } from "./auth";
+import { compressToolResult, type CompressionMode } from "./compression";
 
 type Any = Record<string, any>;
-
-const RTK_TOOL_LIMIT = 2400;
-const RTK_HEAD = 1200;
-const RTK_TAIL = 600;
-
-function compressToolResult(text: string): string {
-  if (text.length <= RTK_TOOL_LIMIT) return text;
-  return `${text.slice(0, RTK_HEAD)}\n\n[… ${text.length - RTK_HEAD - RTK_TAIL} characters elided by the token saver …]\n\n${text.slice(-RTK_TAIL)}`;
-}
 
 const CAVEMAN_PROMPT =
   "Be maximally terse. No greetings, no restating the question, no hedging. Short sentences. Code stays exact.";
@@ -43,8 +35,8 @@ type Settings = {
   headroom_url: string | null;
 };
 
-export async function applyTokenSavers(body: Any, bypass: boolean): Promise<Any> {
-  if (bypass) return body;
+export async function applyTokenSavers(body: Any, bypass: boolean, mode: CompressionMode = "configured"): Promise<Any> {
+  if (bypass || mode === "off") return body;
   let settings: Settings;
   try {
     settings = getSettings() as unknown as Settings;
@@ -53,15 +45,20 @@ export async function applyTokenSavers(body: Any, bypass: boolean): Promise<Any>
   }
 
   try {
-    if (settings.rtk_enabled) {
+    const localMode = mode === "local" || mode === "aggressive";
+    if (localMode || settings.rtk_enabled) {
+      const level = mode === "aggressive" ? "aggressive" : "standard";
+      const compress = (text: string) => compressToolResult(text, level);
       for (const msg of body.messages ?? []) {
-        if (msg.role === "tool" && typeof msg.content === "string") {
-          msg.content = compressToolResult(msg.content);
-        }
+        if (msg.role === "tool" && typeof msg.content === "string") msg.content = compress(msg.content);
         if (Array.isArray(msg.content)) {
           for (const part of msg.content) {
             if (part?.type === "tool_result" && typeof part.content === "string") {
-              part.content = compressToolResult(part.content);
+              part.content = compress(part.content);
+            } else if (part?.type === "tool_result" && Array.isArray(part.content)) {
+              for (const text of part.content) {
+                if (text?.type === "text" && typeof text.text === "string") text.text = compress(text.text);
+              }
             }
           }
         }
@@ -81,7 +78,7 @@ export async function applyTokenSavers(body: Any, bypass: boolean): Promise<Any>
   }
 
   try {
-    if (settings.headroom_enabled && settings.headroom_url) {
+    if (mode === "configured" && settings.headroom_enabled && settings.headroom_url) {
       const res = await fetch(`${settings.headroom_url.replace(/\/+$/, "")}/compress`, {
         method: "POST",
         headers: { "content-type": "application/json" },

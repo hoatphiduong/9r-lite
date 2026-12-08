@@ -121,8 +121,9 @@ export default function TokenSaver() {
 
       <Alert tone="info">
         Savers run after translation on the gateway and fail open: if one errors, the request goes
-        through unchanged. A client can opt out per request with the header{" "}
-        <code className="font-mono">X-9r-Token-Saver: off</code>.
+        through unchanged. Per request, use{" "}
+        <code className="font-mono">X-9R-Compression: configured|local|aggressive|off</code>;{" "}
+        <code className="font-mono">X-9r-Token-Saver: off</code> remains a hard bypass.
       </Alert>
 
       <Card className="mt-4 divide-y divide-border px-4">

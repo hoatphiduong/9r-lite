@@ -61,14 +61,12 @@ export default function Endpoint() {
     if (!quiet) setLoading(true);
     if (!quiet) setError(null);
     try {
-      const [keysRes, settingsRes, defaultsRes] = await Promise.all([
+      const [keysRes, settingsRes] = await Promise.all([
         api<{ items: KeyItem[] }>("/api/keys"),
         api<Settings>("/api/settings"),
-        api<{ items: DefaultKeyItem[] }>("/api/keys/defaults"),
       ]);
       setKeys(keysRes.items);
       setSettings(settingsRes);
-      setDefaultKeys(defaultsRes.items);
     } catch (err) {
       if (!quiet) setError(err instanceof ApiError ? err.message : "Could not load this page.");
     } finally {
@@ -78,6 +76,11 @@ export default function Endpoint() {
 
   useEffect(() => {
     void load();
+    // The default key is returned in full, so it is fetched once instead of on
+    // every refresh tick.
+    void api<{ items: DefaultKeyItem[] }>("/api/keys/defaults")
+      .then((res) => setDefaultKeys(res.items))
+      .catch(() => {});
   }, [load]);
   useAutoRefresh(() => load(true));
 
@@ -304,7 +307,8 @@ export default function Endpoint() {
             <div>
               <p className="text-sm font-semibold">Require API key</p>
               <p className="text-xs text-text-muted">
-                Requests without a valid key are rejected with 401.
+                Requests without a valid key are rejected with 401. The dashboard always requires
+                signing in.
               </p>
             </div>
             <Toggle

@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import { db } from "./db";
 import { requireSession } from "./auth";
 import { getProvider, isExecutable, PROVIDERS } from "./providers/registry";
+import { previewRoute } from "./router";
 
 type Any = Record<string, any>;
 
@@ -24,6 +25,18 @@ function modelConnectionsFor(models: string[], value: unknown): (string | null)[
 
 export const routingRoutes = new Hono();
 routingRoutes.use("*", requireSession);
+
+routingRoutes.get("/routing/preview", (c) => {
+  const model = c.req.query("model")?.trim();
+  if (!model || model.length > 120) return invalid(c, "A model name of at most 120 characters is required.");
+  const { plan, candidates } = previewRoute(model);
+  return c.json({
+    requestedModel: plan.requestedModel,
+    combo: plan.combo,
+    strategy: plan.strategy,
+    candidates,
+  });
+});
 
 // ---------------------------------------------------------------- combos
 
@@ -61,6 +74,18 @@ routingRoutes.get("/combos/presets", (c) => {
         strategy: "roundrobin",
         models: ["gemini/gemini-2.5-flash", "openai/gpt-5.4-mini", "claude/claude-haiku-4.5"],
       },
+      {
+        name: "auto/coding",
+        kind: "chat",
+        strategy: "fallback",
+        models: ["claude/claude-sonnet-5-5", "openai/gpt-5.5", "gemini/gemini-2.5-pro"],
+      },
+      {
+        name: "auto/cheap",
+        kind: "chat",
+        strategy: "smart",
+        models: ["gemini/gemini-2.5-flash", "openai/gpt-5.4-mini", "claude/claude-haiku-4.5"],
+      },
     ],
   });
 });
@@ -72,15 +97,18 @@ routingRoutes.post("/combos", async (c) => {
   if (!name) return invalid(c, "Name is required.");
   if (/\s/.test(name)) return invalid(c, "Combo names cannot contain spaces.");
   const kind = ["chat", "vision", "audio"].includes(body.kind) ? body.kind : "chat";
-  const strategy = ["fallback", "roundrobin", "smart", "fusion"].includes(body.strategy) ? body.strategy : "fallback";
+  if (body.strategy !== undefined && !["fallback", "roundrobin", "smart"].includes(body.strategy)) {
+    return invalid(c, "Only fallback, roundrobin, and smart strategies are supported.");
+  }
+  const strategy = ["roundrobin", "smart"].includes(body.strategy) ? body.strategy : "fallback";
   const inputModels: unknown[] = Array.isArray(body.models) ? body.models : [];
   const rows = inputModels
     .map((model, index) => ({
       model,
       connectionId: Array.isArray(body.modelConnections) ? body.modelConnections[index] : null,
     }))
-    .filter((row) => validModelString(row.model))
-    .slice(0, 20);
+    .filter((row) => validModelString(row.model));
+  if (rows.length > 20) return invalid(c, "Combos support at most 20 models.");
   const models = rows.map((row) => row.model as string);
   const modelConnections = modelConnectionsFor(models, rows.map((row) => row.connectionId));
   if (models.length === 0) return invalid(c, "Add at least one model.");
@@ -124,32 +152,50 @@ routingRoutes.patch("/combos/:id", async (c) => {
   if (!row) return c.json({ error: "not_found" }, 404);
   const body = (await c.req.json().catch(() => null)) as Any;
   if (!body) return invalid(c, "Body must be JSON.");
+  let nextName: string | null = null;
   if (typeof body.name === "string" && body.name.trim()) {
     const name = body.name.trim().slice(0, 64);
     if (/\s/.test(name)) return invalid(c, "Combo names cannot contain spaces.");
     const clash = db.query("SELECT id FROM combos WHERE name = ? AND id != ?").get(name, id);
     if (clash) return c.json({ error: "name_taken", message: `A combo named “${name}” already exists.` }, 409);
-    db.run("UPDATE combos SET name = ? WHERE id = ?", [name, id]);
+    if (db.query("SELECT 1 FROM aliases WHERE alias = ?").get(name)) {
+      return c.json({ error: "name_taken", message: `“${name}” is already used by an alias.` }, 409);
+    }
+    nextName = name;
   }
-  if (["fallback", "roundrobin", "smart", "fusion"].includes(body.strategy)) {
-    db.run("UPDATE combos SET strategy = ? WHERE id = ?", [body.strategy, id]);
+
+  if (body.strategy !== undefined && !["fallback", "roundrobin", "smart"].includes(body.strategy)) {
+    return invalid(c, "Only fallback, roundrobin, and smart strategies are supported.");
   }
+
+  let nextModels: string[] | null = null;
+  let nextModelConnections: (string | null)[] | null = null;
   if (Array.isArray(body.models)) {
     const rows = (body.models as unknown[])
       .map((model, index) => ({
         model,
         connectionId: Array.isArray(body.modelConnections) ? body.modelConnections[index] : null,
       }))
-      .filter((row) => validModelString(row.model))
-      .slice(0, 20);
+      .filter((row) => validModelString(row.model));
+    if (rows.length > 20) return invalid(c, "Combos support at most 20 models.");
     const models = rows.map((row) => row.model as string);
     if (models.length === 0) return invalid(c, "A combo needs at least one model.");
-    const modelConnections = modelConnectionsFor(models, rows.map((row) => row.connectionId));
-    db.run("UPDATE combos SET models = ?, model_connections = ? WHERE id = ?", [JSON.stringify(models), JSON.stringify(modelConnections), id]);
+    nextModels = models;
+    nextModelConnections = modelConnectionsFor(models, rows.map((row) => row.connectionId));
   } else if (Array.isArray(body.modelConnections)) {
-    const models = JSON.parse(row.models) as string[];
-    const modelConnections = modelConnectionsFor(models, body.modelConnections);
-    db.run("UPDATE combos SET model_connections = ? WHERE id = ?", [JSON.stringify(modelConnections), id]);
+    nextModelConnections = modelConnectionsFor(JSON.parse(row.models) as string[], body.modelConnections);
+  }
+
+  if (nextName) db.run("UPDATE combos SET name = ? WHERE id = ?", [nextName, id]);
+  if (body.strategy) db.run("UPDATE combos SET strategy = ? WHERE id = ?", [body.strategy, id]);
+  if (nextModels) {
+    db.run("UPDATE combos SET models = ?, model_connections = ? WHERE id = ?", [
+      JSON.stringify(nextModels),
+      JSON.stringify(nextModelConnections),
+      id,
+    ]);
+  } else if (nextModelConnections) {
+    db.run("UPDATE combos SET model_connections = ? WHERE id = ?", [JSON.stringify(nextModelConnections), id]);
   }
   db.run("UPDATE combos SET updated_at = ? WHERE id = ?", [Date.now(), id]);
   const updated = db.query("SELECT * FROM combos WHERE id = ?").get(id) as Any;
@@ -187,6 +233,15 @@ routingRoutes.put("/aliases/:alias", async (c) => {
   if (alias === target) return invalid(c, "An alias cannot point at itself.");
   if (db.query("SELECT 1 FROM combos WHERE name = ?").get(alias)) {
     return c.json({ error: "name_taken", message: `“${alias}” is already used by a combo.` }, 409);
+  }
+  let cursor = target;
+  const visited = new Set([alias]);
+  while (true) {
+    if (visited.has(cursor)) return invalid(c, "Aliases cannot form a cycle.");
+    visited.add(cursor);
+    const next = db.query("SELECT target FROM aliases WHERE alias = ?").get(cursor) as { target: string } | null;
+    if (!next) break;
+    cursor = next.target;
   }
   if (!getProvider(target.split("/")[0]) && !target.includes("/")) {
     // bare targets are fine (model ids); nothing to validate beyond length

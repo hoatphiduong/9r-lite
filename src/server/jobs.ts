@@ -13,6 +13,7 @@ const FIFTEEN_MIN = 15 * 60_000;
 let started = false;
 let lastSweep = 0;
 let lastQuota = Date.now();
+let quotaRunning = false;
 let lastCheckin = Date.now();
 let checkinRunning = false;
 let lastRollup = "";
@@ -27,14 +28,16 @@ async function sweep() {
   }
   try {
     cleanupOAuthStates();
-    const cutoff = Date.now() - 7 * 86_400_000;
-    db.run("DELETE FROM request_details WHERE ts < ?", [cutoff]);
+    db.run("DELETE FROM request_details WHERE ts < ?", [Date.now() - 7 * 86_400_000]);
+    db.run("DELETE FROM usage_history WHERE ts < ?", [Date.now() - 365 * 86_400_000]);
   } catch (e) {
     console.error("[9r-lite] cleanup failed:", e);
   }
 }
 
 async function quotaSweep() {
+  if (quotaRunning) return;
+  quotaRunning = true;
   lastQuota = Date.now();
   try {
     const result = await syncQuotas();
@@ -43,6 +46,8 @@ async function quotaSweep() {
     }
   } catch (e) {
     console.error("[9r-lite] quota sweep failed:", e);
+  } finally {
+    quotaRunning = false;
   }
 }
 
@@ -96,5 +101,7 @@ export function startJobs() {
   if (started) return;
   started = true;
   setTimeout(() => void sweep(), 10_000);
+  // Don't leave fresh installs routing blind for the first 15 minutes.
+  setTimeout(() => void quotaSweep(), 15_000);
   setInterval(tick, 60_000);
 }

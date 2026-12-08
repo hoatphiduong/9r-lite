@@ -23,7 +23,8 @@ export async function api<T>(path: string, init: ApiInit = {}): Promise<T> {
       credentials: "same-origin",
       body: json !== undefined ? JSON.stringify(json) : rest.body,
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
     throw new ApiError("Network error. Is the gateway running?", 0);
   }
 
@@ -36,7 +37,11 @@ export async function api<T>(path: string, init: ApiInit = {}): Promise<T> {
   }
 
   if (!res.ok) {
-    if (res.status === 401) window.dispatchEvent(new Event("9r-unauthorized"));
+    // Only a missing/expired session logs the dashboard out; a wrong password on
+    // a re-auth prompt is just an error message.
+    if (res.status === 401 && data?.error === "unauthorized") {
+      window.dispatchEvent(new Event("9r-unauthorized"));
+    }
     const message =
       data?.error?.message ||
       data?.message ||
@@ -84,15 +89,28 @@ export type TokenSaverSettings = {
   headroom: { enabled: boolean; url: string };
 };
 
+export type UpdateCheck =
+  | { status: "check_failed" }
+  | {
+      status: "update_available" | "up_to_date" | "unknown_local_build" | "local_ahead" | "diverged";
+      currentCommit: string | null;
+      latestCommit: string;
+      message: string;
+      committedAt: string;
+      commitUrl: string;
+    };
+
 export type Settings = {
   requireLogin: boolean;
   locale: string;
   theme: string;
   stickyLimit: number;
   evenUsage: boolean;
+  quotaHeadroom: boolean;
   passwordSet: boolean;
   defaultPassword: boolean;
   version: string;
+  commit: string | null;
   tailscaleUrl: string;
   tokenSaver: TokenSaverSettings;
 };
@@ -175,6 +193,21 @@ export type ComboItem = {
 };
 
 export type AliasItem = { alias: string; target: string; updatedAt: number };
+
+export type RoutePreviewCandidate = {
+  provider: string;
+  model: string;
+  connectionId: string | null;
+  connectionLabel: string | null;
+  reason: "eligible" | "paused" | "cooling_down" | "quota_exhausted" | "pinned" | "executor_unavailable";
+};
+
+export type RoutePreview = {
+  requestedModel: string;
+  combo: string | null;
+  strategy: ComboItem["strategy"];
+  candidates: RoutePreviewCandidate[];
+};
 
 export type CatalogModel = { id: string; label: string; disabled: boolean; overrides: Record<string, number> };
 export type CatalogProvider = {

@@ -1,11 +1,32 @@
-// Runs the API suite against a throwaway server on :20243 with a fresh DB.
-// Reuses a mock upstream if one is already listening on :20129.
-import { rmSync } from "node:fs";
-import { resolve } from "node:path";
+// Runs the API suite against a fresh mock upstream and an isolated data directory.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createServer } from "node:net";
 
-const PORT = "20243";
-const DATA_DIR = "./data-e2e";
 const PASSWORD = "e2e-password";
+const HOST = "127.0.0.1";
+
+async function freePort(): Promise<number> {
+  return await new Promise((resolvePort, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, HOST, () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close();
+        reject(new Error("Could not allocate an isolated test port."));
+        return;
+      }
+      server.close((error) => error ? reject(error) : resolvePort(address.port));
+    });
+  });
+}
+
+const [apiPort, mockPort] = await Promise.all([freePort(), freePort()]);
+const PORT = String(apiPort);
+const MOCK_BASE = `http://${HOST}:${mockPort}`;
+const DATA_DIR = mkdtempSync(join(tmpdir(), "9r-lite-api-e2e-"));
 
 async function reachable(url: string) {
   try {
@@ -24,58 +45,62 @@ async function waitFor(url: string, label: string) {
   throw new Error(`${label} did not start`);
 }
 
-rmSync(resolve(DATA_DIR), { recursive: true, force: true });
-
 const children: Bun.Subprocess<"ignore", "inherit", "inherit">[] = [];
 let exitCode = 1;
 
 try {
-  const unit = Bun.spawn([process.execPath, "tests/unit-translate.ts"], { stdout: "inherit", stderr: "inherit" });
-  const unitCode = await unit.exited;
-  if (unitCode !== 0) throw new Error("translator unit checks failed");
-
-  if (!(await reachable("http://127.0.0.1:20129/v1/chat/completions"))) {
-    children.push(
-      Bun.spawn([process.execPath, "tests/mock-upstream.ts"], { stdout: "inherit", stderr: "inherit" })
-    );
-    await waitFor("http://127.0.0.1:20129/v1/chat/completions", "mock upstream");
+  for (const unitFile of ["tests/unit-translate.ts", "tests/compression.test.ts", "tests/update-check.test.ts"]) {
+    const unit = Bun.spawn([process.execPath, unitFile], { stdout: "inherit", stderr: "inherit" });
+    const unitCode = await unit.exited;
+    if (unitCode !== 0) throw new Error(`${unitFile} failed`);
   }
+
+  children.push(
+    Bun.spawn([process.execPath, "tests/mock-upstream.ts"], {
+      env: { ...process.env, PORT: String(mockPort) },
+      stdout: "inherit",
+      stderr: "inherit",
+    })
+  );
+  await waitFor(`${MOCK_BASE}/__stats`, "isolated mock upstream");
 
   children.push(
     Bun.spawn([process.execPath, "src/server/index.ts"], {
       env: {
         ...process.env,
+        HOST,
         PORT,
         DATA_DIR,
         INITIAL_PASSWORD: PASSWORD,
         JWT_SECRET: "e2e-jwt-secret",
         APP_SECRET: "e2e-app-secret",
         AUTH_COOKIE_SECURE: "false",
+        UPSTREAM_TIMEOUT_MS: "1000",
         // Point the OAuth-only providers at the local mock.
-        PROVIDER_CODEX_BASE_URL: "http://127.0.0.1:20129/codex",
-        PROVIDER_KIRO_BASE_URL: "http://127.0.0.1:20129/kiro",
-        PROVIDER_ANTIGRAVITY_BASE_URL: "http://127.0.0.1:20129/antigravity",
-        "PROVIDER_MINIMAX-CODE-GLOBAL_BASE_URL": "http://127.0.0.1:20129/minimax/mavis/api/v1/llm/v1/messages",
-        "PROVIDER_MINIMAX-CODE-GLOBAL_MODELS_URL": "http://127.0.0.1:20129/minimax/mavis/api/v1/models?region=en&buildEnv=prod",
-        "PROVIDER_MINIMAX-CODE-GLOBAL_QUOTA_URL": "http://127.0.0.1:20129",
-        "PROVIDER_MINIMAX-CODE-GLOBAL_PLAN_URL": "http://127.0.0.1:20129",
+        PROVIDER_CODEX_BASE_URL: `${MOCK_BASE}/codex`,
+        PROVIDER_KIRO_BASE_URL: `${MOCK_BASE}/kiro`,
+        PROVIDER_ANTIGRAVITY_BASE_URL: `${MOCK_BASE}/antigravity`,
+        "PROVIDER_MINIMAX-CODE-GLOBAL_BASE_URL": `${MOCK_BASE}/minimax/mavis/api/v1/llm/v1/messages`,
+        "PROVIDER_MINIMAX-CODE-GLOBAL_MODELS_URL": `${MOCK_BASE}/minimax/mavis/api/v1/models?region=en&buildEnv=prod`,
+        "PROVIDER_MINIMAX-CODE-GLOBAL_QUOTA_URL": MOCK_BASE,
+        "PROVIDER_MINIMAX-CODE-GLOBAL_PLAN_URL": MOCK_BASE,
         OAUTH_CODEX_CLIENT_ID: "mock-codex-client",
-        OAUTH_CODEX_AUTHORIZE_URL: "http://127.0.0.1:20129/oauth/authorize",
-        OAUTH_CODEX_TOKEN_URL: "http://127.0.0.1:20129/oauth/token",
+        OAUTH_CODEX_AUTHORIZE_URL: `${MOCK_BASE}/oauth/authorize`,
+        OAUTH_CODEX_TOKEN_URL: `${MOCK_BASE}/oauth/token`,
         OAUTH_KIRO_CLIENT_ID: "mock-kiro-client",
-        OAUTH_KIRO_DEVICE_URL: "http://127.0.0.1:20129/oauth/device",
-        OAUTH_KIRO_TOKEN_URL: "http://127.0.0.1:20129/oauth/token",
+        OAUTH_KIRO_DEVICE_URL: `${MOCK_BASE}/oauth/device`,
+        OAUTH_KIRO_TOKEN_URL: `${MOCK_BASE}/oauth/token`,
         OAUTH_ANTIGRAVITY_CLIENT_ID: "mock-ag-client",
-        OAUTH_ANTIGRAVITY_AUTHORIZE_URL: "http://127.0.0.1:20129/oauth/authorize",
-        OAUTH_ANTIGRAVITY_TOKEN_URL: "http://127.0.0.1:20129/oauth/token",
+        OAUTH_ANTIGRAVITY_AUTHORIZE_URL: `${MOCK_BASE}/oauth/authorize`,
+        OAUTH_ANTIGRAVITY_TOKEN_URL: `${MOCK_BASE}/oauth/token`,
         "OAUTH_MINIMAX-CODE-GLOBAL_CLIENT_ID": "mcode-public",
-        "OAUTH_MINIMAX-CODE-GLOBAL_DEVICE_URL": "http://127.0.0.1:20129/oauth/minimax/device",
-        "OAUTH_MINIMAX-CODE-GLOBAL_TOKEN_URL": "http://127.0.0.1:20129/oauth/minimax/token",
+        "OAUTH_MINIMAX-CODE-GLOBAL_DEVICE_URL": `${MOCK_BASE}/oauth/minimax/device`,
+        "OAUTH_MINIMAX-CODE-GLOBAL_TOKEN_URL": `${MOCK_BASE}/oauth/minimax/token`,
         // Provider usage APIs and CLI credential stores for the M4 checks.
-        PROVIDER_KIRO_QUOTA_URL: "http://127.0.0.1:20129/kiro/usage",
-        PROVIDER_CLAUDE_QUOTA_URL: "http://127.0.0.1:20129/quota/claude",
-        PROVIDER_COARENA_QUOTA_URL: "http://127.0.0.1:20129/coarena/limits",
-        PROVIDER_ONEAIAPIKEY_QUOTA_URL: "http://127.0.0.1:20129/oneaiapikey/subscription",
+        PROVIDER_KIRO_QUOTA_URL: `${MOCK_BASE}/kiro/usage`,
+        PROVIDER_CLAUDE_QUOTA_URL: `${MOCK_BASE}/quota/claude`,
+        PROVIDER_COARENA_QUOTA_URL: `${MOCK_BASE}/coarena/limits`,
+        PROVIDER_ONEAIAPIKEY_QUOTA_URL: `${MOCK_BASE}/oneaiapikey/subscription`,
         IMPORT_ROOT: resolve("./tests/fixtures/cli-home"),
       },
       stdout: "inherit",
@@ -85,13 +110,15 @@ try {
   await waitFor(`http://127.0.0.1:${PORT}/api/health`, "test server");
 
   const suite = Bun.spawn([process.execPath, "tests/e2e.ts"], {
-    env: { ...process.env, BASE: `http://127.0.0.1:${PORT}`, DATA_DIR, INITIAL_PASSWORD: PASSWORD },
+    env: { ...process.env, BASE: `http://${HOST}:${PORT}`, MOCK_BASE, DATA_DIR, INITIAL_PASSWORD: PASSWORD },
     stdout: "inherit",
     stderr: "inherit",
   });
   exitCode = await suite.exited;
 } finally {
   for (const child of children) child.kill();
+  await Promise.all(children.map((child) => child.exited));
+  rmSync(DATA_DIR, { recursive: true, force: true });
 }
 
 process.exit(exitCode);

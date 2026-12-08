@@ -41,13 +41,14 @@ function toItem(row: KeyRow) {
 const KEY_COLUMNS =
   "id, name, last4, is_active, is_default, access_restricted, access_allow, created_at, last_used_at";
 
-function normalizeAllow(value: unknown): string[] | null {
+function normalizeAllow(value: unknown): string[] | "too_many" | null {
   if (!Array.isArray(value)) return null;
-  return value
+  const allow = value
     .filter((v): v is string => typeof v === "string")
     .map((v) => v.trim().slice(0, 120))
-    .filter(Boolean)
-    .slice(0, 50);
+    .filter(Boolean);
+  if (allow.length > 50) return "too_many";
+  return allow;
 }
 
 export const keysRoutes = new Hono();
@@ -90,7 +91,11 @@ keysRoutes.post("/", async (c) => {
   const name =
     typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 60) : "Untitled key";
   const restricted = body.accessRestricted === true;
-  const allow = normalizeAllow(body.accessAllow) ?? [];
+  const parsedAllow = normalizeAllow(body.accessAllow);
+  if (parsedAllow === "too_many") {
+    return c.json({ error: "too_many_models", message: "A key can allow at most 50 models." }, 400);
+  }
+  const allow = parsedAllow ?? [];
 
   const plaintext = generateApiKey();
   const id = crypto.randomUUID();
@@ -134,6 +139,9 @@ keysRoutes.patch("/:id", async (c) => {
   }
   if ("accessAllow" in body) {
     const allow = normalizeAllow(body.accessAllow);
+    if (allow === "too_many") {
+      return c.json({ error: "too_many_models", message: "A key can allow at most 50 models." }, 400);
+    }
     if (allow) {
       db.run("UPDATE api_keys SET access_allow = ? WHERE id = ?", [allow.length ? JSON.stringify(allow) : null, id]);
     }

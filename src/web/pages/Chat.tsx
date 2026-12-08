@@ -1,6 +1,6 @@
 import React, { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAutoRefresh } from "../lib/useAutoRefresh";
-import { MessageSquare, Plus, Send } from "lucide-react";
+import { MessageSquare, Plus, Send, Square } from "lucide-react";
 import { AliasItem, api, ModelCatalog } from "../lib/api";
 import { Alert, Button, Card, EmptyState, Field, PageHeader } from "../components/ui";
 
@@ -25,6 +25,8 @@ export default function Chat() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const resettingRef = useRef(false);
 
   const loadModels = useCallback(async (initial = false) => {
     try {
@@ -74,18 +76,28 @@ export default function Chat() {
     setDraft("");
     setError(null);
     setSending(true);
+    const controller = new AbortController();
+    requestRef.current = controller;
+    resettingRef.current = false;
     try {
       const result = await api<ChatResponse>("/api/playground/chat", {
         method: "POST",
         json: { model: selected, messages: next },
+        signal: controller.signal,
       });
       const response = messageText(result.choices?.[0]?.message?.content);
       if (!response) throw new Error("The model returned an empty response.");
       setMessages([...next, { role: "assistant", content: response }]);
     } catch (e) {
-      setMessages(next);
-      setError(e instanceof Error ? e.message : "Chat request failed.");
+      if (e instanceof DOMException && e.name === "AbortError") {
+        if (!resettingRef.current) setError("Request stopped.");
+      } else {
+        setMessages(next);
+        setError(e instanceof Error ? e.message : "Chat request failed.");
+      }
     } finally {
+      if (requestRef.current === controller) requestRef.current = null;
+      resettingRef.current = false;
       setSending(false);
     }
   }
@@ -95,7 +107,7 @@ export default function Chat() {
       <PageHeader
         title="Chat"
         description="Try a configured model using your dashboard session. Messages stay in this page only."
-        actions={<Button variant="secondary" size="sm" onClick={() => { setMessages([]); setDraft(""); setError(null); }}><Plus className="size-4" /> New chat</Button>}
+        actions={<div className="flex gap-2">{sending && <Button variant="secondary" size="sm" onClick={() => requestRef.current?.abort()}><Square className="size-3.5" /> Stop</Button>}<Button variant="secondary" size="sm" onClick={() => { resettingRef.current = true; requestRef.current?.abort(); setMessages([]); setDraft(""); setError(null); }}><Plus className="size-4" /> New chat</Button></div>}
       />
       {error && <div className="mb-4"><Alert>{error}</Alert></div>}
       {loading ? (

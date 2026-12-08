@@ -1,6 +1,8 @@
 import { test, expect } from "@playwright/test";
 import { MOCK_BASE, TEST_KEY, watchPage } from "./helpers";
 
+const MOCK_ORIGIN = new URL(MOCK_BASE).origin;
+
 test.describe("S06 combo model picker", () => {
   test("offers only models from connections that passed a test", async ({ page }) => {
     const w = watchPage(page);
@@ -86,6 +88,29 @@ test.describe("S06 combo model picker", () => {
     comboList = await page.request.get("/api/combos");
     saved = ((await comboList.json()).items ?? []).find((item: any) => item.name === "picker-combo");
     expect(saved.modelConnections).toEqual([chosenConnection.id, firstConnection.id]);
+
+    // Preview renders the stored order without contacting the upstream.
+    const statsBefore = await (await page.request.get(`${MOCK_ORIGIN}/__stats`)).json();
+    await comboRow.getByRole("button", { name: "Preview route for picker-combo", exact: true }).click();
+    const preview = page.getByRole("list", { name: "Route preview for picker-combo" });
+    await expect(preview).toBeVisible();
+    const previewItems = preview.getByRole("listitem");
+    await expect(previewItems).toHaveCount(2);
+    await expect(previewItems.nth(0)).toContainText("openai-compatible/mock-1");
+    await expect(previewItems.nth(0)).toContainText("Picker mock duplicate");
+    await expect(previewItems.nth(0)).toContainText("pinned");
+    await expect(previewItems.nth(1)).toContainText("openai-compatible/mock-claude");
+    await expect(previewItems.nth(1)).toContainText("Picker mock");
+    const statsAfter = await (await page.request.get(`${MOCK_ORIGIN}/__stats`)).json();
+    expect(statsAfter.chatRequests).toBe(statsBefore.chatRequests);
+
+    await page.getByRole("button", { name: "New combo", exact: true }).first().click();
+    const smartForm = page.getByRole("dialog", { name: "New combo" });
+    await smartForm.getByLabel("Strategy", { exact: true }).selectOption("smart");
+    await expect(smartForm.getByLabel("Strategy", { exact: true })).toHaveValue("smart");
+    await smartForm.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(page.getByRole("button", { name: "auto/coding", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "auto/cheap", exact: true })).toBeVisible();
 
     await w.expectClean();
 

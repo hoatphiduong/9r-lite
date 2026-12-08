@@ -7,6 +7,7 @@ import { requireSession } from "./auth";
 import { decryptSecret, encryptSecret } from "./crypto";
 import { getProvider, isExecutable } from "./providers/registry";
 import { ensureFreshToken } from "./oauth";
+import { baseUrlError, originOf } from "./baseUrl";
 import type { ConnRow } from "./router";
 
 type ConnBody = {
@@ -276,8 +277,9 @@ connectionsRoutes.post("/", async (c) => {
   }
 
   const rawBase = typeof body.baseUrl === "string" && body.baseUrl.trim() ? body.baseUrl.trim() : defaultBase;
-  if (!validHttpUrl(rawBase)) {
-    return c.json({ error: "invalid_base_url", message: "Base URL must be a valid http(s) URL." }, 400);
+  const baseError = baseUrlError(rawBase);
+  if (baseError) {
+    return c.json({ error: "invalid_base_url", message: baseError }, 400);
   }
   const baseName =
     typeof body.name === "string" && body.name.trim()
@@ -314,6 +316,30 @@ connectionsRoutes.patch("/:id", async (c) => {
     return c.json({ error: "invalid_body" }, 400);
   }
 
+  const data = readData(row);
+  const newKey = typeof body.apiKey === "string" && body.apiKey.trim() ? body.apiKey.trim() : "";
+  const hasBase = typeof body.baseUrl === "string" && row.auth_type === "apikey";
+  if (hasBase) {
+    const raw = (body.baseUrl as string).trim();
+    const baseError = baseUrlError(raw);
+    if (baseError) {
+      return c.json({ error: "invalid_base_url", message: baseError }, 400);
+    }
+    // Pointing a connection at a different host would ship the stored key there,
+    // so the operator has to supply the key that belongs to the new host.
+    const current = data.baseUrl ?? getProvider(row.provider)?.baseUrl ?? "";
+    if (originOf(raw) !== originOf(current) && !newKey) {
+      return c.json(
+        { error: "api_key_required", message: "Enter the API key again when you change the base URL host." },
+        400
+      );
+    }
+    data.baseUrl = raw.replace(/\/+$/, "");
+  }
+  if (newKey && row.auth_type === "apikey") {
+    data.apiKeyEnc = encryptSecret(newKey);
+  }
+
   if (typeof body.name === "string" && body.name.trim()) {
     db.run("UPDATE provider_connections SET name = ? WHERE id = ?", [body.name.trim().slice(0, 80), id]);
   }
@@ -323,19 +349,7 @@ connectionsRoutes.patch("/:id", async (c) => {
   if (typeof body.isActive === "boolean") {
     db.run("UPDATE provider_connections SET is_active = ? WHERE id = ?", [body.isActive ? 1 : 0, id]);
   }
-
-  const data = readData(row);
-  if (typeof body.baseUrl === "string" && row.auth_type === "apikey") {
-    const raw = body.baseUrl.trim();
-    if (!validHttpUrl(raw)) {
-      return c.json({ error: "invalid_base_url", message: "Base URL must be a valid http(s) URL." }, 400);
-    }
-    data.baseUrl = raw.replace(/\/+$/, "");
-  }
-  if (typeof body.apiKey === "string" && body.apiKey.trim() && row.auth_type === "apikey") {
-    data.apiKeyEnc = encryptSecret(body.apiKey.trim());
-  }
-  if (typeof body.baseUrl === "string" || (typeof body.apiKey === "string" && body.apiKey.trim())) {
+  if (hasBase || (newKey && row.auth_type === "apikey")) {
     db.run("UPDATE provider_connections SET data = ? WHERE id = ?", [JSON.stringify(data), id]);
   }
   db.run("UPDATE provider_connections SET updated_at = ? WHERE id = ?", [Date.now(), id]);
@@ -391,6 +405,32 @@ connectionsRoutes.get("/:id/models", async (c) => {
 });
 
 connectionsRoutes.delete("/:id", (c) => {
-  db.run("DELETE FROM provider_connections WHERE id = ?", [c.req.param("id")]);
+  const id = c.req.param("id");
+  const pinnedIn: string[] = [];
+  const combos = db.query("SELECT name, model_connections FROM combos").all() as {
+    name: string;
+    model_connections: string | null;
+  }[];
+  for (const combo of combos) {
+    let ids: unknown = [];
+    try {
+      ids = JSON.parse(combo.model_connections ?? "[]");
+    } catch {
+      ids = [];
+    }
+    if (Array.isArray(ids) && ids.includes(id)) pinnedIn.push(combo.name);
+  }
+  if (pinnedIn.length) {
+    return c.json(
+      {
+        error: "in_use",
+        message: `This connection is pinned in combo${pinnedIn.length === 1 ? "" : "s"} ${pinnedIn
+          .map((name) => `“${name}”`)
+          .join(", ")}. Remove the pin in Combos first.`,
+      },
+      409
+    );
+  }
+  db.run("DELETE FROM provider_connections WHERE id = ?", [id]);
   return c.json({ ok: true });
 });

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useAutoRefresh } from "../lib/useAutoRefresh";
-import { Database, Download, KeyRound, Languages, Palette, ShieldCheck, Upload } from "lucide-react";
-import { api, ApiError, Settings as SettingsData } from "../lib/api";
+import { Database, Download, ExternalLink, KeyRound, Languages, Palette, RefreshCw, ShieldCheck, Upload } from "lucide-react";
+import { api, ApiError, Settings as SettingsData, UpdateCheck } from "../lib/api";
 import { useTheme, ThemeMode } from "../lib/theme";
 import {
   Alert,
@@ -57,6 +57,15 @@ export default function Settings() {
   const [data, setData] = useState<SettingsData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const stickyDirty = useRef(false);
+  const lastPatchAt = useRef(0);
+  const patchSeq = useRef(0);
+  const loadSeq = useRef(0);
+  const appliedSeq = useRef(0);
+  const patchesInFlight = useRef(0);
+  const [confirmAuthOff, setConfirmAuthOff] = useState(false);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheck | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
 
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
@@ -67,10 +76,23 @@ export default function Settings() {
   const fileRef = useRef<HTMLInputElement>(null);
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importing, setImporting] = useState(false);
+  const [dbPassword, setDbPassword] = useState("");
+  const [backupBusy, setBackupBusy] = useState(false);
 
   const load = useCallback(async (initial = false) => {
+    const startedAt = Date.now();
+    const seqAtStart = patchSeq.current;
+    const requestSeq = ++loadSeq.current;
     try {
       const res = await api<SettingsData>("/api/settings");
+      if (
+        requestSeq !== loadSeq.current ||
+        startedAt < lastPatchAt.current ||
+        patchesInFlight.current > 0 ||
+        patchSeq.current !== seqAtStart
+      ) {
+        return;
+      }
       setData((current) => current ? { ...res, tokenSaver: res.tokenSaver ?? current.tokenSaver, stickyLimit: stickyDirty.current ? current.stickyLimit : res.stickyLimit } : res);
       if (initial) setMode(
         res.theme === "light" || res.theme === "dark" ? (res.theme as ThemeMode) : "system"
@@ -87,12 +109,23 @@ export default function Settings() {
   useAutoRefresh(() => load());
 
   const patch = async (body: Record<string, unknown>) => {
+    lastPatchAt.current = Date.now();
+    const seq = ++patchSeq.current;
+    patchesInFlight.current += 1;
     try {
       const res = await api<SettingsData>("/api/settings", { method: "PATCH", json: body });
-      setData((d) => (d ? { ...res, tokenSaver: res.tokenSaver ?? d.tokenSaver } : res));
+      if (seq > appliedSeq.current) {
+        appliedSeq.current = seq;
+        setData((d) => (d ? { ...res, tokenSaver: res.tokenSaver ?? d.tokenSaver } : res));
+      }
       toast.push("Saved.", "success");
     } catch (err) {
       toast.push(err instanceof ApiError ? err.message : "Could not save.", "error");
+    } finally {
+      patchesInFlight.current -= 1;
+      // Reconcile with the server after the last write settles: overlapping
+      // PATCHes can commit in a different order than they were sent.
+      if (patchesInFlight.current === 0) void load();
     }
   };
 
@@ -113,11 +146,12 @@ export default function Settings() {
         method: "POST",
         json: { currentPassword: current, newPassword: next },
       });
-      toast.push("Password updated.");
+      toast.push("Password updated. Sign in again with the new password.");
       setCurrent("");
       setNext("");
       setConfirm("");
       setData((d) => (d ? { ...d, passwordSet: true, defaultPassword: false } : d));
+      setTimeout(() => window.location.assign("/login"), 1200);
     } catch (err) {
       setPasswordError(err instanceof ApiError ? err.message : "Could not change the password.");
     } finally {
@@ -125,13 +159,63 @@ export default function Settings() {
     }
   };
 
+  const checkUpdates = async () => {
+    setCheckingUpdates(true);
+    setUpdateError(null);
+    try {
+      const result = await api<UpdateCheck>("/api/settings/updates");
+      setUpdateCheck(result.status === "check_failed" ? null : result);
+      if (result.status === "check_failed") setUpdateError("Could not check GitHub for updates.");
+    } catch (err) {
+      setUpdateCheck(null);
+      setUpdateError(err instanceof ApiError ? err.message : "Could not check GitHub for updates.");
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const downloadBackup = async () => {
+    if (!dbPassword) {
+      toast.push("Enter the dashboard password first.", "error");
+      return;
+    }
+    setBackupBusy(true);
+    try {
+      const res = await fetch("/api/settings/db/backup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: dbPassword }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        throw new Error(data?.message ?? data?.error?.message ?? "Could not download the backup.");
+      }
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `9r-lite-${stamp}.sqlite`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : "Could not download the backup.", "error");
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
   const runImport = async () => {
     if (!importFile) return;
+    if (!dbPassword) {
+      toast.push("Enter the dashboard password first.", "error");
+      return;
+    }
     setImporting(true);
     try {
       const form = new FormData();
       form.set("file", importFile);
       form.set("confirm", "replace");
+      form.set("password", dbPassword);
       await api("/api/settings/db/import", { method: "POST", body: form });
       toast.push("Database replaced. Reloading…");
       setTimeout(() => window.location.reload(), 800);
@@ -166,6 +250,53 @@ export default function Settings() {
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Section
+          icon={<RefreshCw className="size-4" />}
+          title="Software updates"
+          description="Check the upstream master branch. Apply updates manually on the Docker host."
+        >
+          <div className="space-y-3">
+            <Button variant="secondary" size="sm" loading={checkingUpdates} onClick={() => void checkUpdates()}>
+              <RefreshCw className="size-3.5" aria-hidden="true" />
+              Check for updates
+            </Button>
+            {updateError && <Alert tone="danger">{updateError}</Alert>}
+            {updateCheck && updateCheck.status !== "check_failed" && (
+              <div className="space-y-2 rounded-lg border border-border bg-surface-2 p-3">
+                <p className="text-sm font-semibold">
+                  {updateCheck.status === "update_available" && "A newer commit is available."}
+                  {updateCheck.status === "up_to_date" && "This build is up to date."}
+                  {updateCheck.status === "unknown_local_build" && "Latest upstream commit found; local build SHA is unknown."}
+                  {updateCheck.status === "local_ahead" && "This build is ahead of the upstream branch."}
+                  {updateCheck.status === "diverged" && "Local and upstream histories have diverged."}
+                </p>
+                <p className="text-sm text-text-muted">{updateCheck.message}</p>
+                <p className="break-all font-mono text-xs text-text-faint">
+                  {updateCheck.currentCommit ? `Installed: ${updateCheck.currentCommit.slice(0, 12)} · ` : ""}
+                  Latest: {updateCheck.latestCommit.slice(0, 12)} · {new Date(updateCheck.committedAt).toLocaleString()}
+                </p>
+                <a
+                  href={updateCheck.commitUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-sm font-semibold text-accent hover:underline"
+                >
+                  View commit <ExternalLink className="size-3.5" aria-hidden="true" />
+                </a>
+                {updateCheck.status === "update_available" && (
+                  <div className="space-y-2 border-t border-border pt-3">
+                    <p className="text-sm">Back up your data and review local changes before updating from the project directory:</p>
+                    <pre className="overflow-x-auto rounded-md bg-surface px-3 py-2 text-xs"><code>git status --short{"\n"}git pull --ff-only{"\n"}GIT_COMMIT=$(git rev-parse HEAD) docker compose up -d --build</code></pre>
+                    <p className="text-xs text-text-muted">
+                      Commit or stash any local changes before pulling. The build tags the new image with the checked-out commit; the application does not run commands or replace its container.
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </Section>
+
+        <Section
           icon={<ShieldCheck className="size-4" />}
           title="Gateway access"
           description="When on, /v1 needs a 9r API key and this dashboard needs the password."
@@ -180,7 +311,10 @@ export default function Settings() {
             <Toggle
               checked={data.requireLogin}
               label="Require authentication"
-              onChange={(requireLogin) => void patch({ requireLogin })}
+              onChange={(requireLogin) => {
+                if (!requireLogin) setConfirmAuthOff(true);
+                else void patch({ requireLogin: true });
+              }}
             />
           </div>
         </Section>
@@ -242,13 +376,28 @@ export default function Settings() {
                 <p className="mt-0.5 text-xs text-text-faint">
                   Pick the least-used key first (today's tokens, then requests) so one key's quota does not run
                   out while the others sit idle. Keys the provider reports as out of quota are skipped until
-                  the window resets.
+                  the window resets. This is used when quota-headroom ordering is off.
                 </p>
               </div>
               <Toggle
                 checked={data.evenUsage}
+                disabled={data.quotaHeadroom}
                 onChange={(evenUsage) => void patch({ evenUsage })}
                 label="Even key usage"
+              />
+            </div>
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <p className="text-sm font-medium">Prefer quota headroom</p>
+                <p className="mt-0.5 text-xs text-text-faint">
+                  Order accounts by the remaining quota in fresh provider snapshots. Unknown or stale quota stays neutral.
+                  This takes precedence over even usage and sticky rotation.
+                </p>
+              </div>
+              <Toggle
+                checked={data.quotaHeadroom}
+                onChange={(quotaHeadroom) => void patch({ quotaHeadroom })}
+                label="Prefer quota headroom"
               />
             </div>
             <Field label="Sticky limit" htmlFor="sticky">
@@ -258,7 +407,7 @@ export default function Settings() {
                 min={0}
                 max={20}
                 value={data.stickyLimit}
-                disabled={data.evenUsage}
+                disabled={data.evenUsage || data.quotaHeadroom}
                 onChange={(e) => {
                   stickyDirty.current = true;
                   setData({ ...data, stickyLimit: Number(e.target.value) });
@@ -336,18 +485,29 @@ export default function Settings() {
             <div>
               <h2 className="text-sm font-semibold">Database</h2>
               <p className="mt-0.5 text-sm text-text-muted">
-                Download a consistent copy, or replace everything from a backup. Both actions only
-                work from this machine.
+                Download a consistent copy, or replace everything from a backup. Both actions ask
+                for the dashboard password again.
               </p>
             </div>
           </div>
           <div className="mt-4 space-y-3">
+            <Field
+              label="Dashboard password"
+              htmlFor="db-password"
+              hint="Asked again for both actions below; it is not stored."
+            >
+              <PasswordField
+                id="db-password"
+                autoComplete="current-password"
+                value={dbPassword}
+                onChange={(e) => setDbPassword(e.target.value)}
+              />
+            </Field>
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => {
-                window.location.assign("/api/settings/db/backup");
-              }}
+              loading={backupBusy}
+              onClick={() => void downloadBackup()}
             >
               <Download className="size-3.5" aria-hidden="true" />
               Download backup
@@ -387,6 +547,18 @@ export default function Settings() {
       </div>
 
       <p className="mt-6 text-center text-xs text-text-faint">9r-lite v{data.version}</p>
+
+      <ConfirmModal
+        open={confirmAuthOff}
+        onClose={() => setConfirmAuthOff(false)}
+        onConfirm={() => {
+          setConfirmAuthOff(false);
+          void patch({ requireLogin: false });
+        }}
+        title="Disable gateway authentication?"
+        body="Clients can call the gateway without an API key. Only do this on a trusted local network."
+        confirmLabel="Disable authentication"
+      />
 
       <ConfirmModal
         open={!!importFile}

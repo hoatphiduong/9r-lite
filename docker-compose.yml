@@ -1,6 +1,9 @@
 services:
   app:
-    build: .
+    build:
+      context: .
+      args:
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
     image: 9r-lite:latest
     restart: unless-stopped
     ports:
@@ -12,11 +15,13 @@ services:
       PORT: "20128"
       DATA_DIR: /app/data
       # Generated and stored in the 9r-data volume on first start when unset.
+      # Read the generated owner password with: docker compose exec app cat /app/data/secrets.env
       JWT_SECRET: ${JWT_SECRET:-}
       APP_SECRET: ${APP_SECRET:-}
-      INITIAL_PASSWORD: ${INITIAL_PASSWORD:-123456}
+      INITIAL_PASSWORD: ${INITIAL_PASSWORD:-}
       AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
       TAILSCALE_URL: ${TAILSCALE_URL:-}
+      GIT_COMMIT: ${GIT_COMMIT:-unknown}
     volumes:
       - 9r-data:/app/data
     healthcheck:

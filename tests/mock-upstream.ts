@@ -1,9 +1,9 @@
-// OpenAI-, Anthropic-, Codex-, Kiro- and Antigravity-compatible mock upstream
-// plus a mock OAuth identity server. Port 20129.
+// OpenAI-, Anthropic-, Codex-, Kiro-, Antigravity-, and MiniMax-compatible mocks.
 // OpenAI surface accepts Bearer test-key; Anthropic accepts x-api-key test-key.
 import { createHash } from "node:crypto";
 
-const PORT = 20129;
+const PORT = Number(process.env.PORT || 20129);
+const mockStats: { chatRequests: number; lastChatBody: unknown } = { chatRequests: 0, lastChatBody: null };
 
 const enc = new TextEncoder();
 
@@ -92,6 +92,9 @@ Bun.serve({
     const bearerOk = req.headers.get("authorization") === "Bearer test-key";
     const apiKeyOk = req.headers.get("x-api-key") === "test-key";
 
+    if (req.method === "GET" && url.pathname === "/__stats") return Response.json(mockStats);
+    if (req.method === "POST" && url.pathname === "/v1/chat/completions") mockStats.chatRequests += 1;
+
     if (req.method === "GET" && url.pathname === "/v1/models") {
       if (!bearerOk && !apiKeyOk) return Response.json({ error: "invalid key" }, { status: 401 });
       return Response.json({
@@ -103,9 +106,24 @@ Bun.serve({
       });
     }
 
+    if (url.pathname === "/hang/v1/chat/completions" && req.method === "POST") {
+      await Bun.sleep(1500);
+      return Response.json({ error: { message: "late response" } });
+    }
+    if (url.pathname === "/quota/v1/chat/completions" && req.method === "POST") {
+      return Response.json({ error: { message: "insufficient_quota: exceeded your current quota" } }, { status: 429 });
+    }
+    if (url.pathname === "/rate/v1/chat/completions" && req.method === "POST") {
+      return Response.json(
+        { error: { message: "Too many requests; please retry shortly." } },
+        { status: 429, headers: { "retry-after": "2" } }
+      );
+    }
+
     if (url.pathname === "/v1/chat/completions" && req.method === "POST") {
       if (!bearerOk) return Response.json({ error: "invalid key" }, { status: 401 });
       const body = (await req.json().catch(() => ({}))) as { model?: string; stream?: boolean; messages?: unknown };
+      mockStats.lastChatBody = body;
       const model = body.model || "mock-1";
 
       // Provider-side "model is off" rejection: 400 about the model, not the

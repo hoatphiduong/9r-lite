@@ -64,8 +64,13 @@ function totalsFor(start: number): Totals {
 export const usageRoutes = new Hono();
 usageRoutes.use("*", requireSession);
 
+const summaryCache = new Map<string, { at: number; body: Record<string, unknown> }>();
+const SUMMARY_TTL_MS = 5000;
+
 usageRoutes.get("/summary", (c) => {
   const range = c.req.query("range") ?? "24h";
+  const cached = summaryCache.get(range);
+  if (cached && Date.now() - cached.at < SUMMARY_TTL_MS) return c.json(cached.body);
   const start = rangeStart(range);
   const totals = totalsFor(start);
   const byProvider = db
@@ -94,7 +99,9 @@ usageRoutes.get("/summary", (c) => {
     )
     .all(Date.now() - 13 * 86_400_000) as Record<string, unknown>[];
   const routes = routesFor(start);
-  return c.json({ range, totals, routes, byProvider, byModel, byDay });
+  const body = { range, totals, routes, byProvider, byModel, byDay };
+  summaryCache.set(range, { at: Date.now(), body });
+  return c.json(body);
 });
 
 function routesFor(start: number) {
@@ -282,11 +289,8 @@ usageRoutes.post("/quota/refresh", async (c) => {
     const row = db.query("SELECT id FROM provider_connections WHERE id = ?").get(body.id) as { id: string } | null;
     if (!row) return c.json({ error: "not_found" }, 404);
     ids = [row.id];
-  } else {
-    ids = (db.query("SELECT id FROM provider_connections").all() as { id: string }[]).map((r) => r.id);
   }
-  const result = ids.length ? await syncQuotas(ids) : { synced: 0, failed: 0, skipped: 0 };
-  return c.json(result);
+  return c.json(await syncQuotas(ids));
 });
 
 // MiniMax Code's daily check-in (its 每日签到 credits). The scheduler asks

@@ -63,7 +63,7 @@ function Dashboard() {
     );
   }
 
-  const authed = status.authenticated || !status.requireLogin;
+  const authed = status.authenticated;
 
   return (
     <Routes>

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useAutoRefresh } from "../lib/useAutoRefresh";
-import { Layers, ListPlus, Pencil, Plus, Trash2 } from "lucide-react";
-import { AliasItem, api, ApiError, ComboItem, formatDate, ModelCatalog } from "../lib/api";
+import { Eye, Layers, ListPlus, Pencil, Plus, Trash2 } from "lucide-react";
+import { AliasItem, api, ApiError, ComboItem, formatDate, ModelCatalog, RoutePreview } from "../lib/api";
 import {
   Alert,
   Badge,
@@ -58,6 +58,8 @@ export default function Combos() {
 
   const [deleting, setDeleting] = useState<ComboItem | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [previews, setPreviews] = useState<Record<string, RoutePreview>>({});
+  const [previewBusy, setPreviewBusy] = useState<string | null>(null);
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerGroups, setPickerGroups] = useState<PickerGroup[] | null>(null);
@@ -113,6 +115,18 @@ export default function Combos() {
       modelConnections: combo.models.map((_, index) => combo.modelConnections?.[index] ?? null),
     });
     setFormOpen(true);
+  };
+
+  const previewCombo = async (combo: ComboItem) => {
+    setPreviewBusy(combo.id);
+    try {
+      const result = await api<RoutePreview>(`/api/routing/preview?model=${encodeURIComponent(combo.name)}`);
+      setPreviews((current) => ({ ...current, [combo.id]: result }));
+    } catch (err) {
+      toast.push(err instanceof ApiError ? err.message : "Could not preview this route.", "error");
+    } finally {
+      setPreviewBusy(null);
+    }
   };
 
   const loadPicker = useCallback(async () => {
@@ -290,6 +304,17 @@ export default function Combos() {
   const strategyTone = (s: ComboItem["strategy"]) =>
     s === "fallback" ? "info" : s === "roundrobin" ? "accent" : "warning";
 
+  const reasonTone = (reason: RoutePreview["candidates"][number]["reason"]) =>
+    reason === "eligible"
+      ? "success"
+      : reason === "pinned"
+        ? "info"
+        : reason === "cooling_down"
+          ? "warning"
+          : reason === "quota_exhausted"
+            ? "danger"
+            : "neutral";
+
   return (
     <div>
       <PageHeader
@@ -313,6 +338,9 @@ export default function Combos() {
         </div>
       )}
 
+      <div className="mb-2 text-xs text-text-muted">
+        Smart order uses known catalog or override prices; unknown prices stay last and equal prices keep their listed order.
+      </div>
       <div className="mb-4 flex flex-wrap items-center gap-2">
         <span className="text-sm text-text-muted">Start from a preset:</span>
         {presets.map((p) => (
@@ -354,8 +382,25 @@ export default function Combos() {
                       {combo.models.join(" → ")}
                     </p>
                     <p className="mt-1 text-xs text-text-faint">Created {formatDate(combo.createdAt)}</p>
+                    {previews[combo.id] && (
+                      <ol className="mt-3 space-y-1.5" aria-label={`Route preview for ${combo.name}`}>
+                        {previews[combo.id].candidates.map((candidate, index) => (
+                          <li key={`${candidate.provider}/${candidate.model}/${candidate.connectionId ?? index}`} className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="font-mono text-text-muted">{index + 1}. {candidate.provider}/{candidate.model}</span>
+                            {candidate.connectionLabel && <span className="text-text-faint">{candidate.connectionLabel}</span>}
+                            <Badge tone={reasonTone(candidate.reason)}>{candidate.reason.replaceAll("_", " ")}</Badge>
+                          </li>
+                        ))}
+                        {previews[combo.id].candidates.length === 0 && (
+                          <li className="text-xs text-text-faint">No route candidates resolved.</li>
+                        )}
+                      </ol>
+                    )}
                   </div>
                   <div className="flex items-center gap-1">
+                    <IconButton label={`Preview route for ${combo.name}`} disabled={previewBusy === combo.id} onClick={() => void previewCombo(combo)}>
+                      <Eye className="size-4" />
+                    </IconButton>
                     <IconButton label={`Edit ${combo.name}`} onClick={() => openEdit(combo)}>
                       <Pencil className="size-4" />
                     </IconButton>
@@ -488,6 +533,7 @@ export default function Combos() {
               >
                 <option value="fallback">Fallback — try each in order</option>
                 <option value="roundrobin">Round-robin — rotate between targets</option>
+                <option value="smart">Smart — lowest known catalog price first</option>
               </select>
             </Field>
           </div>

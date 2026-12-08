@@ -147,11 +147,50 @@ export async function buildExec(
   return { provider: def.id, format: "openai", model: target.model, url: `${base}/chat/completions`, headers, connectionId: conn.id, label: conn.name ?? def.label };
 }
 
+/** Strip credential-bearing query parameters before a URL is logged or stored. */
+export function redactUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    for (const name of [...parsed.searchParams.keys()]) {
+      if (/^(key|api_key|apikey|access_token|token)$/i.test(name)) parsed.searchParams.set(name, "REDACTED");
+    }
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
+export class UpstreamTimeoutError extends Error {}
+
+const UPSTREAM_TIMEOUT_MS = Math.max(1_000, Number(process.env.UPSTREAM_TIMEOUT_MS ?? 120_000));
+
 export async function callUpstream(exec: Exec, body: unknown, signal: AbortSignal): Promise<Response> {
-  return fetch(exec.url, {
-    method: "POST",
-    headers: exec.headers,
-    body: JSON.stringify(body),
-    signal,
-  });
+  // The timeout only bounds the wait for response headers. Once they arrive the
+  // body may stream for as long as the client stays connected.
+  const controller = new AbortController();
+  const abortFromClient = () => controller.abort();
+  if (signal.aborted) controller.abort();
+  else signal.addEventListener("abort", abortFromClient, { once: true });
+
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, UPSTREAM_TIMEOUT_MS);
+
+  try {
+    return await fetch(exec.url, {
+      method: "POST",
+      headers: exec.headers,
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut && !signal.aborted) {
+      throw new UpstreamTimeoutError(`Upstream did not respond within ${UPSTREAM_TIMEOUT_MS}ms.`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }

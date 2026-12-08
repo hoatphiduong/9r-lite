@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
-import { DATA_DIR } from "./config";
+import { ALLOW_INSECURE_DEFAULTS, DATA_DIR, DEV_INITIAL_PASSWORD, INITIAL_PASSWORD } from "./config";
 import { runMigrations } from "./migrate";
 import { encryptSecret, generateApiKey, hmacHex } from "./crypto";
 
@@ -14,6 +14,21 @@ db.exec(`
 `);
 
 runMigrations(db);
+
+// The first login stores INITIAL_PASSWORD as the owner password, so a known
+// default would become the permanent one.
+{
+  const row = db.query("SELECT password_hash FROM settings WHERE id = 1").get() as
+    | { password_hash: string | null }
+    | null;
+  if (row && !row.password_hash && INITIAL_PASSWORD === DEV_INITIAL_PASSWORD && !ALLOW_INSECURE_DEFAULTS) {
+    console.error(
+      "[9r-lite] refusing to start: INITIAL_PASSWORD is the built-in default and no owner password is set yet. " +
+        "Set INITIAL_PASSWORD in .env, or ALLOW_INSECURE_DEFAULTS=1 for throwaway local runs."
+    );
+    process.exit(1);
+  }
+}
 
 // First boot only: one ready-to-use key so the gateway works before any setup.
 // If the owner deletes it, it is not recreated (default_keys_seeded stays 1).

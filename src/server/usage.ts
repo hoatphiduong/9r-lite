@@ -1,25 +1,12 @@
 // Usage recording: one row per attempt, cost from overrides or the static table.
 
 import { db } from "./db";
-import { basePricing, costMicro } from "./providers/registry";
+import { invalidateTodayUsage } from "./router";
+import { costMicro } from "./providers/registry";
+import { effectivePricing } from "./pricing";
 import type { Usage } from "./translate/sse";
 
 export type UsageStatus = "ok" | "error" | "aborted";
-
-export function priceFor(provider: string | null, model: string | null) {
-  if (provider && model) {
-    const row = db
-      .query(
-        "SELECT input_micro_per_mtok AS i, output_micro_per_mtok AS o, cached_input_micro_per_mtok AS c FROM pricing_overrides WHERE provider = ? AND model = ?"
-      )
-      .get(provider, model) as { i: number | null; o: number | null; c: number | null } | null;
-    if (row) {
-      const base = basePricing(model);
-      return { input: row.i ?? base.input, output: row.o ?? base.output, cached: row.c ?? base.cached };
-    }
-  }
-  return basePricing(model ?? "");
-}
 
 export function recordUsage(opts: {
   provider: string | null;
@@ -31,7 +18,7 @@ export function recordUsage(opts: {
   status: UsageStatus;
   meta?: Record<string, unknown>;
 }): number {
-  const price = priceFor(opts.provider, opts.model);
+  const { price } = effectivePricing(opts.provider, opts.model);
   const cost = opts.usage ? costMicro(price, opts.usage) : 0;
   const info = db.run(
     `INSERT INTO usage_history
@@ -53,6 +40,7 @@ export function recordUsage(opts: {
       JSON.stringify(opts.meta ?? {}),
     ]
   );
+  if (opts.status === "ok" && opts.connectionId) invalidateTodayUsage();
   return Number(info.lastInsertRowid);
 }
 

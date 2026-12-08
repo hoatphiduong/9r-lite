@@ -1,14 +1,26 @@
 import { Hono } from "hono";
-import type { Context } from "hono";
-import { getConnInfo } from "hono/bun";
 import { readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { db } from "./db";
-import { getSettings, requireSession } from "./auth";
+import {
+  clearPasswordFailures,
+  getSettings,
+  notePasswordFailure,
+  passwordAttemptLimited,
+  requireSession,
+} from "./auth";
 import { INITIAL_PASSWORD, TAILSCALE_URL } from "./config";
+import { checkForUpdates, type UpdateCheck } from "./updateCheck";
 
 const VERSION = "0.2.0-m1";
+const GIT_COMMIT = /^[a-f0-9]{40}$/i.test(process.env.GIT_COMMIT?.trim() ?? "")
+  ? process.env.GIT_COMMIT!.trim().toLowerCase()
+  : null;
+const UPDATE_CACHE_MS = 5 * 60_000;
+let updateCache: { expiresAt: number; value: UpdateCheck } | null = null;
+let updateFailureUntil = 0;
+let updateRequest: Promise<UpdateCheck> | null = null;
 
 type FullSettings = {
   require_login: number;
@@ -17,6 +29,7 @@ type FullSettings = {
   theme: string;
   sticky_limit: number;
   even_usage: number;
+  quota_headroom: number;
   rtk_enabled: number;
   caveman_enabled: number;
   ponytail_mode: string;
@@ -38,9 +51,11 @@ function publicSettings() {
     theme: s.theme,
     stickyLimit: s.sticky_limit,
     evenUsage: !!s.even_usage,
+    quotaHeadroom: !!s.quota_headroom,
     passwordSet: !!s.password_hash,
     defaultPassword: !s.password_hash,
     version: VERSION,
+    commit: GIT_COMMIT,
     tailscaleUrl: TAILSCALE_URL,
     tokenSaver: {
       rtk: !!s.rtk_enabled,
@@ -50,17 +65,6 @@ function publicSettings() {
       headroom: { enabled: !!s.headroom_enabled, url: s.headroom_url ?? "" },
     },
   };
-}
-
-function isLoopback(c: Context): boolean {
-  try {
-    const info = getConnInfo(c);
-    const addr = info.remote.address;
-    if (!addr) return true;
-    return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
-  } catch {
-    return true;
-  }
 }
 
 const TABLES_ORDER = [
@@ -88,6 +92,25 @@ settingsRoutes.use("*", requireSession);
 
 settingsRoutes.get("/", (c) => c.json(publicSettings()));
 
+settingsRoutes.get("/updates", async (c) => {
+  const now = Date.now();
+  if (updateCache && updateCache.expiresAt > now) return c.json(updateCache.value);
+  if (updateFailureUntil > now) return c.json({ status: "check_failed" } satisfies UpdateCheck);
+
+  try {
+    updateRequest ??= checkForUpdates(GIT_COMMIT);
+    const value = await updateRequest;
+    updateCache = { expiresAt: Date.now() + UPDATE_CACHE_MS, value };
+    updateFailureUntil = 0;
+    return c.json(value);
+  } catch {
+    updateFailureUntil = Date.now() + 30_000;
+    return c.json({ status: "check_failed" } satisfies UpdateCheck);
+  } finally {
+    updateRequest = null;
+  }
+});
+
 settingsRoutes.patch("/", async (c) => {
   let body: Record<string, unknown>;
   try {
@@ -113,8 +136,24 @@ settingsRoutes.patch("/", async (c) => {
   if (typeof body.evenUsage === "boolean") {
     db.run("UPDATE settings SET even_usage = ?, updated_at = ? WHERE id = 1", [body.evenUsage ? 1 : 0, Date.now()]);
   }
+  if (typeof body.quotaHeadroom === "boolean") {
+    db.run("UPDATE settings SET quota_headroom = ?, updated_at = ? WHERE id = 1", [body.quotaHeadroom ? 1 : 0, Date.now()]);
+  }
   return c.json(publicSettings());
 });
+
+async function matchesOwnerPassword(password: string): Promise<boolean> {
+  if (!password) return false;
+  const s = full();
+  if (s.password_hash) {
+    try {
+      return await Bun.password.verify(password, s.password_hash);
+    } catch {
+      return false;
+    }
+  }
+  return password === INITIAL_PASSWORD;
+}
 
 settingsRoutes.post("/password", async (c) => {
   let body: { currentPassword?: unknown; newPassword?: unknown };
@@ -127,29 +166,37 @@ settingsRoutes.post("/password", async (c) => {
   const next = typeof body.newPassword === "string" ? body.newPassword : "";
   if (!current) return c.json({ error: "current_password_required", message: "Enter the current password." }, 400);
   if (next.length < 8) return c.json({ error: "weak_password", message: "Use at least 8 characters." }, 400);
-
-  const s = full();
-  let ok = false;
-  if (s.password_hash) {
-    try {
-      ok = await Bun.password.verify(current, s.password_hash);
-    } catch {
-      ok = false;
-    }
-  } else {
-    ok = current === INITIAL_PASSWORD;
+  if (passwordAttemptLimited(c)) {
+    return c.json({ error: "rate_limited", message: "Too many attempts. Wait a minute." }, 429);
   }
-  if (!ok) return c.json({ error: "wrong_password", message: "The current password is not correct." }, 401);
+
+  if (!(await matchesOwnerPassword(current))) {
+    notePasswordFailure(c);
+    return c.json({ error: "wrong_password", message: "The current password is not correct." }, 401);
+  }
+  clearPasswordFailures(c);
 
   const hash = await Bun.password.hash(next);
   db.run("UPDATE settings SET password_hash = ?, updated_at = ? WHERE id = 1", [hash, Date.now()]);
   return c.json({ ok: true });
 });
 
-settingsRoutes.get("/db/backup", async (c) => {
-  if (!isLoopback(c)) {
-    return c.json({ error: "loopback_only", message: "Backups can only be downloaded from this machine." }, 403);
+settingsRoutes.post("/db/backup", async (c) => {
+  let body: { password?: unknown };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_body" }, 400);
   }
+  if (passwordAttemptLimited(c)) {
+    return c.json({ error: "rate_limited", message: "Too many attempts. Wait a minute." }, 429);
+  }
+  const password = typeof body.password === "string" ? body.password : "";
+  if (!(await matchesOwnerPassword(password))) {
+    notePasswordFailure(c);
+    return c.json({ error: "wrong_password", message: "The dashboard password is not correct." }, 401);
+  }
+  clearPasswordFailures(c);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const file = join(tmpdir(), `9r-lite-backup-${stamp}.sqlite`);
   try {
@@ -173,15 +220,21 @@ settingsRoutes.get("/db/backup", async (c) => {
 });
 
 settingsRoutes.post("/db/import", async (c) => {
-  if (!isLoopback(c)) {
-    return c.json({ error: "loopback_only", message: "Imports can only run from this machine." }, 403);
-  }
   let form: FormData;
   try {
     form = await c.req.formData();
   } catch {
     return c.json({ error: "invalid_body", message: "Send the backup as multipart/form-data." }, 400);
   }
+  if (passwordAttemptLimited(c)) {
+    return c.json({ error: "rate_limited", message: "Too many attempts. Wait a minute." }, 429);
+  }
+  const password = typeof form.get("password") === "string" ? (form.get("password") as string) : "";
+  if (!(await matchesOwnerPassword(password))) {
+    notePasswordFailure(c);
+    return c.json({ error: "wrong_password", message: "The dashboard password is not correct." }, 401);
+  }
+  clearPasswordFailures(c);
   if (form.get("confirm") !== "replace") {
     return c.json({ error: "confirm_required", message: "Send confirm=replace to overwrite the current database." }, 400);
   }
