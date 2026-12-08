@@ -13,6 +13,7 @@ test.describe("S06 combo model picker", () => {
     const add = page.getByRole("dialog", { name: "Add OpenAI-compatible connection" });
     await add.getByLabel("Name", { exact: true }).fill("Picker mock");
     await add.getByLabel("Base URL", { exact: true }).fill(MOCK_BASE);
+    await add.getByLabel("Prefix", { exact: true }).fill("ui");
     await add.getByLabel("API keys", { exact: true }).fill(TEST_KEY);
     await add.getByRole("button", { name: "Add connection", exact: true }).click();
     await expect(add).toBeHidden();
@@ -21,6 +22,7 @@ test.describe("S06 combo model picker", () => {
     const secondAdd = page.getByRole("dialog", { name: "Add OpenAI-compatible connection" });
     await secondAdd.getByLabel("Name", { exact: true }).fill("Picker mock duplicate");
     await secondAdd.getByLabel("Base URL", { exact: true }).fill(MOCK_BASE);
+    await secondAdd.getByLabel("Prefix", { exact: true }).fill("ui");
     await secondAdd.getByLabel("API keys", { exact: true }).fill(TEST_KEY);
     await secondAdd.getByRole("button", { name: "Add connection", exact: true }).click();
     await expect(secondAdd).toBeHidden();
@@ -31,7 +33,7 @@ test.describe("S06 combo model picker", () => {
     await form.getByRole("button", { name: "Browse tested models" }).click();
     const picker = page.getByRole("dialog", { name: "Tested models" });
     await expect(picker).toBeVisible();
-    await expect(picker.getByRole("button", { name: "mock-1", exact: true })).toHaveCount(0);
+    await expect(picker.getByRole("button", { name: "ui/mock-1", exact: true })).toHaveCount(0);
     await picker.getByRole("button", { name: "Done", exact: true }).click();
     await form.getByRole("button", { name: "Cancel", exact: true }).click();
 
@@ -52,16 +54,16 @@ test.describe("S06 combo model picker", () => {
     await form.getByRole("button", { name: "Browse tested models" }).click();
     await expect(picker.getByRole("heading", { name: "Picker mock", exact: true })).toHaveCount(1);
     await expect(picker.getByRole("heading", { name: "Picker mock duplicate", exact: true })).toHaveCount(1);
-    const mockOne = picker.getByRole("button", { name: "mock-1", exact: true });
+    const mockOne = picker.getByRole("button", { name: "ui/mock-1", exact: true });
     await expect(mockOne).toHaveCount(2);
     await expect(mockOne.nth(0)).toHaveAttribute("aria-pressed", "false");
     await mockOne.nth(1).click();
     await expect(mockOne.nth(1)).toHaveAttribute("aria-pressed", "true");
-    await picker.getByRole("button", { name: "mock-claude", exact: true }).first().click();
+    await picker.getByRole("button", { name: "ui/mock-claude", exact: true }).first().click();
     await picker.getByRole("button", { name: "Done", exact: true }).click();
 
     await expect(form.getByLabel("Models", { exact: true })).toHaveValue(
-      /openai-compatible\/mock-1\nopenai-compatible\/mock-claude/
+      /ui\/mock-1\nui\/mock-claude/
     );
     await expect(form.getByLabel("Models", { exact: true })).not.toHaveValue(/connection:/);
     await form.getByRole("button", { name: "Create combo", exact: true }).click();
@@ -74,15 +76,15 @@ test.describe("S06 combo model picker", () => {
     const connectionItems = (await connections.json()).items ?? [];
     const chosenConnection = connectionItems.find((item: any) => item.name === "Picker mock duplicate");
     const firstConnection = connectionItems.find((item: any) => item.name === "Picker mock");
-    expect(saved.models).toEqual(["openai-compatible/mock-1", "openai-compatible/mock-claude"]);
+    expect(saved.models).toEqual(["ui/mock-1", "ui/mock-claude"]);
     expect(saved.modelConnections).toEqual([chosenConnection.id, firstConnection.id]);
 
     await comboRow.getByRole("button", { name: "Edit picker-combo", exact: true }).click();
     const edit = page.getByRole("dialog", { name: "Edit “picker-combo”" });
     await edit.getByRole("button", { name: "Browse tested models" }).click();
     const editPicker = page.getByRole("dialog", { name: "Tested models" });
-    await expect(editPicker.getByRole("button", { name: "mock-1", exact: true }).nth(1)).toHaveAttribute("aria-pressed", "true");
-    await expect(editPicker.getByRole("button", { name: "mock-claude", exact: true }).first()).toHaveAttribute("aria-pressed", "true");
+    await expect(editPicker.getByRole("button", { name: "ui/mock-1", exact: true }).nth(1)).toHaveAttribute("aria-pressed", "true");
+    await expect(editPicker.getByRole("button", { name: "ui/mock-claude", exact: true }).first()).toHaveAttribute("aria-pressed", "true");
     await editPicker.getByRole("button", { name: "Done", exact: true }).click();
     await edit.getByRole("button", { name: "Save combo", exact: true }).click();
     comboList = await page.request.get("/api/combos");

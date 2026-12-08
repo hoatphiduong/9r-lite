@@ -54,6 +54,14 @@ const CLAUDE_BETA =
 const RISK =
   "Subscription OAuth may violate the provider's terms; connect only accounts you own and accept the risk.";
 
+// Free-Pi: the CLI keeps one shared token in ~/.free-pi/agent/credentials.json.
+// Requests carry that token plus the CLI's client identity headers. The origin
+// is overridable for mirrors and local mocks; a trailing /v1 is tolerated.
+export const FREEPI_ORIGIN = (process.env.FREEPI_BASE_URL || "https://api.freepi.ai")
+  .replace(/\/+$/, "")
+  .replace(/\/v1$/, "");
+const FREEPI_SESSION_ID = crypto.randomUUID();
+
 export const PROVIDERS: ProviderDef[] = [
   {
     id: "claude",
@@ -312,6 +320,21 @@ export const PROVIDERS: ProviderDef[] = [
     },
     website: "https://agent.minimax.io",
     riskNote: RISK,
+  },
+  {
+    // The catalog is server-defined (GET /client-version) and syncs through the
+    // connection test; the chat base is the CLI's own OpenAI endpoint.
+    id: "free-pi",
+    label: "Free-Pi",
+    auth: ["apikey"],
+    format: "openai",
+    baseUrl: `${FREEPI_ORIGIN}/v1`,
+    headers: {
+      "x-client-version": process.env.FREEPI_CLIENT_VERSION || "0.6.33",
+      "x-session-id": FREEPI_SESSION_ID,
+    },
+    models: [],
+    riskNote: "Free-Pi keeps one shared CLI token on this machine; import only an account you own.",
   },
   {
     id: "openrouter",

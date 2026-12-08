@@ -49,7 +49,12 @@ const children: Bun.Subprocess<"ignore", "inherit", "inherit">[] = [];
 let exitCode = 1;
 
 try {
-  for (const unitFile of ["tests/unit-translate.ts", "tests/compression.test.ts", "tests/update-check.test.ts"]) {
+  for (const unitFile of [
+    "tests/unit-translate.ts",
+    "tests/compression.test.ts",
+    "tests/update-check.test.ts",
+    "tests/migrate-prefixes.test.ts",
+  ]) {
     const unit = Bun.spawn([process.execPath, unitFile], { stdout: "inherit", stderr: "inherit" });
     const unitCode = await unit.exited;
     if (unitCode !== 0) throw new Error(`${unitFile} failed`);
@@ -102,6 +107,8 @@ try {
         PROVIDER_COARENA_QUOTA_URL: `${MOCK_BASE}/coarena/limits`,
         PROVIDER_ONEAIAPIKEY_QUOTA_URL: `${MOCK_BASE}/oneaiapikey/subscription`,
         IMPORT_ROOT: resolve("./tests/fixtures/cli-home"),
+        // Free-Pi rides the same mock origin for /me, /client-version and /v1.
+        FREEPI_BASE_URL: MOCK_BASE,
       },
       stdout: "inherit",
       stderr: "inherit",

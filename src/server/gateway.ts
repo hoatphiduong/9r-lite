@@ -12,6 +12,7 @@ import {
   clearCooldown,
   cooldownFor,
   connectionsFor,
+  connPrefix,
   executableTargets,
   markCooldown,
   noteSticky,
@@ -104,7 +105,12 @@ function allowedByKey(allow: string[] | null, requested: string, plan: ReturnTyp
   if (!allow) return true;
   if (allow.includes(requested)) return true;
   if (plan.targets.length === 0) return false;
-  return plan.targets.every((t) => allow.includes(`${t.provider}/${t.model}`) || allow.includes(t.model));
+  return plan.targets.every((t) => {
+    // A prefix-scoped model is only covered by its own public id; the same
+    // upstream model on another endpoint must not inherit the permission.
+    if (t.prefix) return allow.includes(`${t.prefix}/${t.model}`);
+    return allow.includes(`${t.provider}/${t.model}`) || allow.includes(t.model);
+  });
 }
 
 // ---------------------------------------------------------------- guardrails
@@ -320,17 +326,22 @@ async function handleChatInner(c: any, format: ClientFormat, auth: { keyId: stri
       ? target.provider === "openai-compatible"
         ? providerConnections.filter((conn) => conn.id === target.connectionId)
         : []
-      : providerConnections;
+      : target.prefix
+        ? providerConnections.filter((conn) => connPrefix(conn) === target.prefix)
+        : providerConnections;
     if (conns.length === 0) {
       lastFailure = {
         status: 503,
         message: target.connectionId
           ? `Pinned connection “${target.connectionId}” is not active for provider “${target.provider}”.`
-          : `No active connection for provider “${target.provider}”.`,
+          : target.prefix
+            ? `No active connection for endpoint “${target.prefix}”.`
+            : `No active connection for provider “${target.provider}”.`,
       };
       continue;
     }
-    const candidates = target.connectionId ? conns : orderedConnections(target.provider, target.model, conns);
+    const routeKey = target.prefix ? `${target.prefix}/${target.model}` : target.model;
+    const candidates = target.connectionId ? conns : orderedConnections(target.provider, routeKey, conns);
     for (const conn of candidates) {
       // Dedupe per (target, connection): two combo members on the same provider
       // must each get their turn on the same account.
@@ -347,7 +358,7 @@ async function handleChatInner(c: any, format: ClientFormat, auth: { keyId: stri
       }
       const attempt = await attemptOnce(c, target, conn, hubBase, requested, format, wantStream, auth.keyId, endpoint, promptChars, estimatedPrompt);
       if (attempt.done) {
-        if (attempt.ok) noteSticky(target.provider, target.model, conns, conn.id);
+        if (attempt.ok) noteSticky(target.provider, routeKey, conns, conn.id);
         return attempt.response;
       }
       lastFailure = attempt.failure ?? lastFailure;
@@ -699,19 +710,63 @@ gatewayRoutes.get("/models", (c) => {
       }
     }
   }
+  // OpenAI-compatible models are upstream-defined, so they come from each active
+  // endpoint's last synced list, exposed only as prefix/model. Bare compatible
+  // ids are never listed: the endpoint has to be part of the public name.
+  const compatible = db
+    .query(
+      `SELECT pc.data AS conn_data, cm.data AS models
+       FROM provider_connections pc
+       JOIN connection_models cm ON cm.connection_id = pc.id
+       WHERE pc.provider = 'openai-compatible' AND pc.is_active = 1 AND cm.error IS NULL`
+    )
+    .all() as { conn_data: string; models: string }[];
+  for (const row of compatible) {
+    let prefix: unknown = null;
+    try {
+      prefix = JSON.parse(row.conn_data ?? "{}").prefix;
+    } catch {
+      prefix = null;
+    }
+    if (typeof prefix !== "string" || !prefix) continue;
+    let synced: { id?: unknown }[] = [];
+    try {
+      synced = JSON.parse(row.models ?? "[]");
+    } catch {
+      synced = [];
+    }
+    for (const model of synced) {
+      const id = String(model?.id ?? "");
+      if (id) ids.set(`${prefix}/${id}`, id);
+    }
+  }
+  // Free-Pi's catalog is server-defined, so it comes from the last passing
+  // connection test and lists both the namespaced and bare model ids.
+  const freepiRows = db
+    .query(
+      `SELECT cm.data AS models
+       FROM provider_connections pc
+       JOIN connection_models cm ON cm.connection_id = pc.id
+       WHERE pc.provider = 'free-pi' AND pc.is_active = 1 AND cm.error IS NULL`
+    )
+    .all() as { models: string }[];
+  for (const row of freepiRows) {
+    let synced: { id?: unknown }[] = [];
+    try {
+      synced = JSON.parse(row.models ?? "[]");
+    } catch {
+      synced = [];
+    }
+    for (const model of synced) {
+      const id = String(model?.id ?? "");
+      if (id && !modelDisabled("free-pi", id)) {
+        ids.set(`free-pi/${id}`, id);
+        ids.set(id, id);
+      }
+    }
+  }
   const aliases = db.query("SELECT alias, target FROM aliases").all() as { alias: string; target: string }[];
   const combos = db.query("SELECT name FROM combos").all() as { name: string }[];
-  // Models actually used through openai-compatible connections (their catalog
-  // is upstream-defined, so recent usage is the best available list).
-  const used = db
-    .query(
-      "SELECT provider, model, MAX(ts) AS last_ts FROM usage_history WHERE model IS NOT NULL AND ts >= ? GROUP BY provider, model ORDER BY last_ts DESC LIMIT 200"
-    )
-    .all(Date.now() - 30 * 86_400_000) as { provider: string | null; model: string }[];
-  for (const row of used) {
-    ids.set(row.model, row.model);
-    if (row.provider && row.provider !== "openai-compatible") ids.set(`${row.provider}/${row.model}`, row.model);
-  }
   const list = new Set<string>(ids.keys());
   for (const a of aliases) list.add(a.alias);
   for (const combo of combos) list.add(combo.name);

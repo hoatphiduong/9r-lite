@@ -540,7 +540,7 @@ export default function Combos() {
           <Field
             label="Models"
             htmlFor="combo-models"
-            hint="One per line: provider/model, a bare model id, an alias, or another combo."
+            hint="One per line: provider/model, prefix/model-id, a bare model id, an alias, or another combo."
           >
             <div className="mb-2 flex justify-end">
               <Button type="button" variant="secondary" size="sm" onClick={openPicker}>
@@ -609,7 +609,8 @@ export default function Combos() {
                   </h3>
                   <ul className="mt-2 flex flex-wrap gap-1.5">
                     {group.models.map((model) => {
-                      const ref = `${group.provider}/${model}`;
+                      // Compatible endpoint models already carry their prefix.
+                      const ref = group.provider === "openai-compatible" ? model : `${group.provider}/${model}`;
                       const active = selectedModels.has(`${ref}|${group.connectionId ?? ""}`);
                       return (
                         <li key={model}>
@@ -639,8 +640,8 @@ export default function Combos() {
             </p>
           ) : null}
           <p className="text-xs text-text-faint">
-            Picked models are written to the Models field as provider/model lines, so the combo routes to that
-            provider.
+            Picked models are written to the Models field as provider/model (or prefix/model) lines, so the combo
+            routes to that provider or endpoint.
           </p>
         </div>
       </Modal>

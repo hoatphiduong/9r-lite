@@ -5,7 +5,7 @@ test.describe("S10 quota page", () => {
   test("S10-H1 connections group by provider and auto refresh is on", async ({ page }) => {
     const w = watchPage(page);
     const name = `Quota page ${Date.now()}`;
-    const res = await page.request.post("/api/connections", { data: { name, baseUrl: MOCK_BASE, apiKey: TEST_KEY } });
+    const res = await page.request.post("/api/connections", { data: { name, baseUrl: MOCK_BASE, prefix: "ui", apiKey: TEST_KEY } });
     const id = (await res.json()).item.id as string;
 
     await page.goto("/dashboard/quota");

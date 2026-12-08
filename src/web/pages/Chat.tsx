@@ -34,7 +34,12 @@ export default function Chat() {
         api<AvailableModels>("/api/connections/available-models"),
         api<ModelCatalog>("/api/models"),
       ]);
-      const usable = new Set(available.items.flatMap((item) => item.models.map((model) => `${item.provider}/${model}`)));
+      // Compatible endpoint models already carry their prefix.
+      const usable = new Set(
+        available.items.flatMap((item) =>
+          item.models.map((model) => (item.provider === "openai-compatible" ? model : `${item.provider}/${model}`))
+        )
+      );
       const choices = new Set<string>(usable);
       const resolvesToUsable = (model: string, visited = new Set<string>()): boolean => {
         if (visited.has(model)) return false;

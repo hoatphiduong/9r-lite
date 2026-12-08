@@ -4,7 +4,7 @@ import { Hono } from "hono";
 import { db } from "./db";
 import { requireSession } from "./auth";
 import { getProvider, isExecutable, PROVIDERS } from "./providers/registry";
-import { previewRoute } from "./router";
+import { prefixExists, previewRoute } from "./router";
 
 type Any = Record<string, any>;
 
@@ -14,10 +14,18 @@ function validModelString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 && value.length <= 120;
 }
 
+// Pins only make sense for OpenAI-compatible targets: the legacy
+// `openai-compatible/model` form or an endpoint-prefixed `prefix/model`.
+function compatibleRef(model: string): boolean {
+  if (model.startsWith("openai-compatible/")) return true;
+  const slash = model.indexOf("/");
+  return slash > 0 && prefixExists(model.slice(0, slash));
+}
+
 function modelConnectionsFor(models: string[], value: unknown): (string | null)[] {
   return models.map((model, index) => {
     const connectionId = Array.isArray(value) ? value[index] : null;
-    return model.startsWith("openai-compatible/") && typeof connectionId === "string" && connectionId.length <= 80
+    return compatibleRef(model) && typeof connectionId === "string" && connectionId.length <= 80
       ? connectionId
       : null;
   });

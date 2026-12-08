@@ -8,7 +8,7 @@ import { decryptSecret, encryptSecret } from "./crypto";
 import { getProvider, isExecutable } from "./providers/registry";
 import { ensureFreshToken } from "./oauth";
 import { baseUrlError, originOf } from "./baseUrl";
-import type { ConnRow } from "./router";
+import { connPrefix, type ConnRow } from "./router";
 
 type ConnBody = {
   provider?: unknown;
@@ -18,7 +18,65 @@ type ConnBody = {
   apiKeys?: unknown;
   priority?: unknown;
   isActive?: unknown;
+  prefix?: unknown;
 };
+
+const PREFIX_MAX = 40;
+const PREFIX_RE = /^[a-z0-9][a-z0-9-]*$/;
+
+const normalizeBase = (value: string) => value.replace(/\/+$/, "");
+
+function compatibleRows(): ConnRow[] {
+  return db.query(`SELECT ${COLUMNS} FROM provider_connections WHERE provider = 'openai-compatible'`).all() as ConnRow[];
+}
+
+function nodePrefixTaken(prefix: string): boolean {
+  return !!db.query("SELECT 1 FROM provider_nodes WHERE prefix = ?").get(prefix);
+}
+
+type PrefixCheck = { ok: true; prefix: string } | { ok: false; error: string; message: string };
+
+// A prefix names one endpoint: required for new compatible connections, safe as
+// a single path segment, unique across endpoints, and one base URL per prefix.
+function checkPrefix(raw: unknown, baseUrl: string): PrefixCheck {
+  const prefix = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (!prefix) {
+    return {
+      ok: false,
+      error: "prefix_required",
+      message: "Choose a prefix. OpenAI-compatible models are called as prefix/model-id.",
+    };
+  }
+  if (prefix.length > PREFIX_MAX || !PREFIX_RE.test(prefix)) {
+    return {
+      ok: false,
+      error: "invalid_prefix",
+      message: "Use one lowercase segment of letters, digits and dashes, starting with a letter or digit.",
+    };
+  }
+  if (prefix === "openai-compatible" || getProvider(prefix) || nodePrefixTaken(prefix)) {
+    return { ok: false, error: "prefix_reserved", message: `“${prefix}” is already used as a provider or node prefix.` };
+  }
+  // Aliases and combos resolve before endpoint prefixes, so a same-named prefix
+  // would be unreachable.
+  if (db.query("SELECT 1 FROM aliases WHERE alias = ?").get(prefix) || db.query("SELECT 1 FROM combos WHERE name = ?").get(prefix)) {
+    return { ok: false, error: "prefix_reserved", message: `“${prefix}” is already used as an alias or combo name.` };
+  }
+  const rows = compatibleRows();
+  for (const row of rows) {
+    if (connPrefix(row) !== prefix) continue;
+    if (normalizeBase(String(readData(row).baseUrl ?? "")) !== baseUrl) {
+      return { ok: false, error: "prefix_in_use", message: `The prefix “${prefix}” already belongs to another endpoint.` };
+    }
+  }
+  for (const row of rows) {
+    const other = connPrefix(row);
+    if (other && other !== prefix && normalizeBase(String(readData(row).baseUrl ?? "")) === baseUrl) {
+      return { ok: false, error: "prefix_mismatch", message: `This base URL already uses the prefix “${other}”.` };
+    }
+  }
+  return { ok: true, prefix };
+}
 
 function readData(row: ConnRow): Record<string, any> {
   try {
@@ -38,6 +96,7 @@ export function toConnItem(row: ConnRow) {
     authType: row.auth_type,
     name: row.name,
     baseUrl: data.baseUrl ?? def?.baseUrl ?? "",
+    prefix: typeof data.prefix === "string" && data.prefix ? data.prefix : null,
     account: data.account ?? row.email ?? null,
     priority: row.priority,
     isActive: !!row.is_active,
@@ -129,6 +188,24 @@ async function probe(row: ConnRow): Promise<ProbeResult> {
   if (!isExecutable(def)) return { ok: false, status: 0, message: "This provider's request format is not wired yet (preview)." };
   const base = baseUrl || def.baseUrl.replace(/\/+$/, "");
 
+  // Free-Pi publishes its catalog at the origin, next to (not under) /v1.
+  if (def.id === "free-pi") {
+    const key = data.apiKeyEnc ? decryptSecret(data.apiKeyEnc) : "";
+    if (!key) return { ok: false, status: 0, message: "Connection has no token; import it again." };
+    const origin = base.replace(/\/v1$/, "");
+    try {
+      const { res, json, text } = await fetchJson(`${origin}/client-version`, {
+        accept: "application/json",
+        ...(def.headers ?? {}),
+        authorization: `Bearer ${key}`,
+      });
+      if (!res.ok) return { ok: false, status: res.status, message: (json?.error?.message ?? text).slice(0, 200) || `HTTP ${res.status}` };
+      return { ok: true, status: res.status, models: parseModelList(json) };
+    } catch (e) {
+      return { ok: false, status: 0, message: e instanceof Error ? e.message : "Network error." };
+    }
+  }
+
   let authHeaders: Record<string, string> = {};
   try {
     if (row.auth_type === "oauth") {
@@ -207,13 +284,20 @@ connectionsRoutes.get("/", (c) => {
 connectionsRoutes.get("/available-models", (c) => {
   const rows = db
     .query(
-      `SELECT pc.id, pc.provider, pc.name, pc.email, cm.data
+      `SELECT pc.id, pc.provider, pc.name, pc.email, pc.data AS conn_data, cm.data
        FROM provider_connections pc
        JOIN connection_models cm ON cm.connection_id = pc.id
        WHERE pc.is_active = 1 AND pc.test_status = 'ok' AND cm.error IS NULL
        ORDER BY pc.provider ASC, pc.name ASC`
     )
-    .all() as { id: string; provider: string; name: string | null; email: string | null; data: string }[];
+    .all() as {
+    id: string;
+    provider: string;
+    name: string | null;
+    email: string | null;
+    conn_data: string;
+    data: string;
+  }[];
   const items = rows
     .map((row) => {
       let models: string[] = [];
@@ -221,6 +305,17 @@ connectionsRoutes.get("/available-models", (c) => {
         models = (JSON.parse(row.data ?? "[]") as { id?: unknown }[]).map((m) => String(m?.id ?? "")).filter(Boolean);
       } catch {
         models = [];
+      }
+      // Compatible endpoint models are only offered as prefix/model, never bare,
+      // so two endpoints reporting the same upstream id stay distinguishable.
+      if (row.provider === "openai-compatible") {
+        let prefix: unknown = null;
+        try {
+          prefix = JSON.parse(row.conn_data ?? "{}").prefix;
+        } catch {
+          prefix = null;
+        }
+        models = typeof prefix === "string" && prefix ? models.map((m) => `${prefix}/${m}`) : [];
       }
       return {
         connectionId: row.id,
@@ -288,10 +383,20 @@ connectionsRoutes.post("/", async (c) => {
 
   const now = Date.now();
   const baseUrl = rawBase.replace(/\/+$/, "");
+  let endpointPrefix: string | null = null;
+  if (providerId === "openai-compatible") {
+    const checked = checkPrefix(body.prefix, baseUrl);
+    if (!checked.ok) return c.json({ error: checked.error, message: checked.message }, 400);
+    endpointPrefix = checked.prefix;
+  }
   const items = apiKeys.map((key, i) => {
     const id = crypto.randomUUID();
     const name = apiKeys.length > 1 ? `${baseName} #${i + 1}` : baseName;
-    const data = JSON.stringify({ baseUrl, apiKeyEnc: encryptSecret(key) });
+    const data = JSON.stringify({
+      baseUrl,
+      ...(endpointPrefix ? { prefix: endpointPrefix } : {}),
+      apiKeyEnc: encryptSecret(key),
+    });
     db.run(
       `INSERT INTO provider_connections
          (id, provider, auth_type, name, priority, is_active, test_status, data, created_at, updated_at)
@@ -317,6 +422,19 @@ connectionsRoutes.patch("/:id", async (c) => {
   }
 
   const data = readData(row);
+  const storedPrefix = connPrefix(row);
+  if (body.prefix !== undefined && body.prefix !== null && storedPrefix) {
+    const requested = typeof body.prefix === "string" ? body.prefix.trim().toLowerCase() : "";
+    if (requested !== storedPrefix) {
+      return c.json(
+        {
+          error: "prefix_immutable",
+          message: `The endpoint prefix “${storedPrefix}” is fixed once created. Add a new connection for another prefix.`,
+        },
+        400
+      );
+    }
+  }
   const newKey = typeof body.apiKey === "string" && body.apiKey.trim() ? body.apiKey.trim() : "";
   const hasBase = typeof body.baseUrl === "string" && row.auth_type === "apikey";
   if (hasBase) {
@@ -334,7 +452,39 @@ connectionsRoutes.patch("/:id", async (c) => {
         400
       );
     }
-    data.baseUrl = raw.replace(/\/+$/, "");
+    const nextBase = normalizeBase(raw);
+    if (storedPrefix) {
+      const clash = compatibleRows().find((other) => {
+        const otherPrefix = connPrefix(other);
+        return (
+          other.id !== row.id &&
+          otherPrefix !== null &&
+          otherPrefix !== storedPrefix &&
+          normalizeBase(String(readData(other).baseUrl ?? "")) === nextBase
+        );
+      });
+      if (clash) {
+        return c.json(
+          { error: "prefix_mismatch", message: `This base URL already uses the prefix “${connPrefix(clash)}”.` },
+          400
+        );
+      }
+    }
+    data.baseUrl = nextBase;
+    // All key rows of one endpoint share its prefix, so its base URL moves with it.
+    if (storedPrefix) {
+      for (const other of compatibleRows()) {
+        if (other.id === row.id || connPrefix(other) !== storedPrefix) continue;
+        const otherData = readData(other);
+        if (normalizeBase(String(otherData.baseUrl ?? "")) === nextBase) continue;
+        otherData.baseUrl = nextBase;
+        db.run("UPDATE provider_connections SET data = ?, updated_at = ? WHERE id = ?", [
+          JSON.stringify(otherData),
+          Date.now(),
+          other.id,
+        ]);
+      }
+    }
   }
   if (newKey && row.auth_type === "apikey") {
     data.apiKeyEnc = encryptSecret(newKey);

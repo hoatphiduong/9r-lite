@@ -5,7 +5,7 @@ test.describe("S07 chat playground", () => {
   test("chats with a tested model using the dashboard session", async ({ page }) => {
     const w = watchPage(page);
     const created = await page.request.post("/api/connections", {
-      data: { name: `Chat mock ${Date.now()}`, baseUrl: MOCK_BASE, apiKey: TEST_KEY },
+      data: { name: `Chat mock ${Date.now()}`, baseUrl: MOCK_BASE, prefix: "ui", apiKey: TEST_KEY },
     });
     expect(created.status()).toBe(201);
     const conn = (await created.json()).item.id as string;
@@ -15,7 +15,7 @@ test.describe("S07 chat playground", () => {
 
       await page.goto("/dashboard/chat");
       await expect(page.getByRole("heading", { level: 1, name: "Chat" })).toBeVisible();
-      await page.getByLabel("Model", { exact: true }).selectOption("openai-compatible/mock-1");
+      await page.getByLabel("Model", { exact: true }).selectOption("ui/mock-1");
       await page.getByLabel("Message", { exact: true }).fill("ping");
       await page.getByRole("button", { name: "Send", exact: true }).click();
       await expect(page.getByText(/pong/)).toBeVisible();

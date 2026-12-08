@@ -40,9 +40,9 @@ function statusBadge(conn: ConnectionItem) {
   return <StatusBadge>Untested</StatusBadge>;
 }
 
-type KeyForm = { provider: string; label: string; name: string; baseUrl: string; apiKey: string };
+type KeyForm = { provider: string; label: string; name: string; baseUrl: string; prefix: string; apiKey: string };
 
-const KEY_FORM_EMPTY: KeyForm = { provider: "openai-compatible", label: "OpenAI-compatible", name: "", baseUrl: "https://api.openai.com/v1", apiKey: "" };
+const KEY_FORM_EMPTY: KeyForm = { provider: "openai-compatible", label: "OpenAI-compatible", name: "", baseUrl: "https://api.openai.com/v1", prefix: "", apiKey: "" };
 
 function parseKeys(raw: string): string[] {
   return [...new Set(raw.split(/\r?\n/).map((k) => k.trim()).filter(Boolean))];
@@ -117,6 +117,7 @@ export default function Providers() {
     return (
       (conn.name ?? "").toLowerCase().includes(q) ||
       conn.baseUrl.toLowerCase().includes(q) ||
+      (conn.prefix ?? "").toLowerCase().includes(q) ||
       conn.provider.toLowerCase().includes(q)
     );
   });
@@ -148,7 +149,7 @@ export default function Providers() {
   const openKeyForm = (provider?: ProviderItem) => {
     setEditingConnection(null);
     if (provider) {
-      setForm({ provider: provider.id, label: provider.label, name: "", baseUrl: "", apiKey: "" });
+      setForm({ provider: provider.id, label: provider.label, name: "", baseUrl: "", prefix: "", apiKey: "" });
     } else {
       setForm(KEY_FORM_EMPTY);
     }
@@ -163,6 +164,7 @@ export default function Providers() {
       label: conn.providerLabel,
       name: conn.name ?? "",
       baseUrl: conn.baseUrl,
+      prefix: conn.prefix ?? "",
       apiKey: "",
     });
     setFormError(null);
@@ -216,6 +218,7 @@ export default function Providers() {
           provider: form.provider,
           name: form.name.trim() || undefined,
           baseUrl: form.baseUrl.trim() || undefined,
+          prefix: form.provider === "openai-compatible" ? form.prefix.trim() : undefined,
           apiKeys: keys,
         },
       });
@@ -517,6 +520,7 @@ export default function Providers() {
                             <div className="min-w-0">
                               <div className="flex flex-wrap items-center gap-2">
                                 <p className="text-sm font-semibold">{conn.name}</p>
+                                {conn.prefix && <Badge tone="info">{conn.prefix}/…</Badge>}
                                 {conn.authType === "oauth" && <Badge tone="neutral">Sign-in</Badge>}
                               </div>
                               <code className="mt-0.5 block max-w-full truncate font-mono text-xs text-text-muted">
@@ -779,6 +783,27 @@ export default function Providers() {
               onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))}
             />
           </Field>
+          {form.provider === "openai-compatible" && (
+            <Field
+              label="Prefix"
+              htmlFor="conn-prefix"
+              hint={
+                editingConnection
+                  ? "Fixed once created — every model on this endpoint is called as prefix/model-id."
+                  : "Models are called as prefix/model-id. Keys added for the same base URL share one prefix."
+              }
+            >
+              <Input
+                id="conn-prefix"
+                placeholder="vendor"
+                spellCheck={false}
+                autoComplete="off"
+                value={form.prefix}
+                readOnly={!!editingConnection}
+                onChange={(e) => setForm((f) => ({ ...f, prefix: e.target.value }))}
+              />
+            </Field>
+          )}
           <Field
             label={editingConnection ? "Replace API key (optional)" : "API keys"}
             htmlFor="conn-keys"
@@ -941,7 +966,9 @@ export default function Providers() {
             </ul>
           ) : null}
           <p className="text-xs text-text-faint">
-            Scans Claude Code, Codex CLI and Gemini CLI credential files for the current OS user.
+            Scans Claude Code, Codex CLI, Gemini CLI and Free-Pi credential files for the current OS user. Free-Pi keeps
+            its token in ~/.free-pi/agent/credentials.json; importing copies it into the encrypted connection store, and
+            it is only ever sent back to Free-Pi.
           </p>
         </div>
       </Modal>
@@ -1039,6 +1066,11 @@ function ModelsModal({
           Pulled live from this connection's model list with its own credentials and saved on this device, so it is
           here again next visit.
         </p>
+        {conn?.provider === "openai-compatible" && conn.prefix && (
+          <p className="text-xs text-text-faint">
+            Call these models as <code className="font-mono">{conn.prefix}/model-id</code>.
+          </p>
+        )}
         {error && <Alert>{error}</Alert>}
         {loading && models === null ? (
           <div className="space-y-2">
@@ -1051,7 +1083,9 @@ function ModelsModal({
             <ul className="divide-y divide-border">
               {models.map((m) => (
                 <li key={m} className="px-3 py-1.5">
-                  <code className="font-mono text-xs text-text">{m}</code>
+                  <code className="font-mono text-xs text-text">
+                    {conn?.provider === "openai-compatible" && conn.prefix ? `${conn.prefix}/${m}` : m}
+                  </code>
                 </li>
               ))}
             </ul>

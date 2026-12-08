@@ -154,6 +154,7 @@ export type ConnectionItem = {
   authType: "oauth" | "apikey" | "cookie";
   name: string | null;
   baseUrl: string;
+  prefix: string | null;
   account: string | null;
   priority: number;
   isActive: boolean;

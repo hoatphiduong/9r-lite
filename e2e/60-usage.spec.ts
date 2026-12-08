@@ -1,7 +1,7 @@
 import { test, expect, type APIRequestContext } from "@playwright/test";
 import { MOCK_BASE, TEST_KEY, watchPage } from "./helpers";
 
-const CHAT_BODY = { model: "mock-1", messages: [{ role: "user", content: "ping" }] };
+const CHAT_BODY = { model: "ui/mock-1", messages: [{ role: "user", content: "ping" }] };
 
 async function cleanup(request: APIRequestContext, ids: { conn: string; key: string }) {
   await request.delete(`/api/keys/${ids.key}`);
@@ -38,7 +38,7 @@ test.describe("S09 usage", () => {
   test("shows input, output, and cached tokens for recent requests", async ({ page, request }) => {
     const w = watchPage(page);
     const connectionRes = await request.post("/api/connections", {
-      data: { name: `Usage cache ${Date.now()}`, baseUrl: MOCK_BASE, apiKey: TEST_KEY },
+      data: { name: `Usage cache ${Date.now()}`, baseUrl: MOCK_BASE, prefix: "ui", apiKey: TEST_KEY },
     });
     expect(connectionRes.status()).toBe(201);
     const connectionId = (await connectionRes.json()).item.id as string;

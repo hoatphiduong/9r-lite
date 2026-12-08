@@ -45,6 +45,7 @@ test.describe("S05 providers and F06 add connection", () => {
     const dialog = page.getByRole("dialog", { name: "Add OpenAI-compatible connection" });
     await dialog.getByLabel("Name", { exact: true }).fill("OpenAI workspace");
     await dialog.getByLabel("Base URL", { exact: true }).fill(MOCK_BASE);
+    await dialog.getByLabel("Prefix", { exact: true }).fill("ui");
     await dialog.getByLabel("API keys", { exact: true }).fill(TEST_KEY);
     await dialog.getByRole("button", { name: "Add connection", exact: true }).click();
     await expect(page.getByText("Connection added.")).toBeVisible();
@@ -85,6 +86,7 @@ test.describe("S05 providers and F06 add connection", () => {
     const dialog = page.getByRole("dialog", { name: "Add OpenAI-compatible connection" });
     await dialog.getByLabel("Name", { exact: true }).fill(name);
     await dialog.getByLabel("Base URL", { exact: true }).fill(MOCK_BASE);
+    await dialog.getByLabel("Prefix", { exact: true }).fill("ui");
     await dialog.getByLabel("API keys", { exact: true }).fill(TEST_KEY);
     await dialog.getByRole("button", { name: "Add connection", exact: true }).click();
     await page.getByRole("button", { name: `${name} 1`, exact: true }).click();
@@ -169,7 +171,7 @@ test.describe("S05 providers and F06 add connection", () => {
     const suffix = Date.now();
     const ids: string[] = [];
     for (const name of [`Bulk probe A ${suffix}`, `Bulk probe B ${suffix}`]) {
-      const res = await page.request.post("/api/connections", { data: { name, baseUrl: MOCK_BASE, apiKey: TEST_KEY } });
+      const res = await page.request.post("/api/connections", { data: { name, baseUrl: MOCK_BASE, prefix: "ui", apiKey: TEST_KEY } });
       expect(res.status()).toBe(201);
       ids.push((await res.json()).item.id);
     }
@@ -192,15 +194,15 @@ test.describe("S05 providers and F06 add connection", () => {
   test("S05-H6 sync models from a connection", async ({ page }) => {
     const w = watchPage(page);
     const name = `Model sync ${Date.now()}`;
-    const res = await page.request.post("/api/connections", { data: { name, baseUrl: MOCK_BASE, apiKey: TEST_KEY } });
+    const res = await page.request.post("/api/connections", { data: { name, baseUrl: MOCK_BASE, prefix: "ui", apiKey: TEST_KEY } });
     const id = (await res.json()).item.id as string;
     await page.goto("/dashboard/providers");
     await page.getByRole("button", { name: `${name} 1`, exact: true }).click();
     await page.getByRole("button", { name: "Models", exact: true }).first().click();
     const dialog = page.getByRole("dialog", { name: `Models · ${name}` });
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByText("mock-1", { exact: true })).toBeVisible();
-    await expect(dialog.getByText("mock-claude", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("ui/mock-1", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("ui/mock-claude", { exact: true })).toBeVisible();
     await expect(dialog.getByText("2 models from the provider")).toBeVisible();
     await dialog.getByRole("button", { name: "Done", exact: true }).click();
     await expect(page.getByText(/2 models synced/)).toBeVisible();
@@ -218,6 +220,7 @@ test.describe("S05 providers and F06 add connection", () => {
     const add = page.getByRole("dialog", { name: "Add OpenAI-compatible connection" });
     await add.getByLabel("Name", { exact: true }).fill("Rotate key mock");
     await add.getByLabel("Base URL", { exact: true }).fill(MOCK_BASE);
+    await add.getByLabel("Prefix", { exact: true }).fill("ui");
     await add.getByLabel("API keys", { exact: true }).fill("wrong-key");
     await add.getByRole("button", { name: "Add connection", exact: true }).click();
     await expect(add).toBeHidden();

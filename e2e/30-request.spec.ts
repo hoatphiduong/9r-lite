@@ -1,7 +1,7 @@
 import { test, expect, type APIRequestContext } from "@playwright/test";
 import { BASE_URL, MOCK_BASE, PASSWORD, TEST_KEY } from "./helpers";
 
-const CHAT_BODY = { model: "mock-1", messages: [{ role: "user", content: "ping" }] };
+const CHAT_BODY = { model: "ui/mock-1", messages: [{ role: "user", content: "ping" }] };
 
 async function loginRequest(request: APIRequestContext) {
   const res = await request.post("/api/auth/login", { data: { password: PASSWORD } });
@@ -13,9 +13,9 @@ async function setRequire(request: APIRequestContext, on: boolean) {
   expect(res.status()).toBe(200);
 }
 
-async function createConnection(request: APIRequestContext, baseUrl = MOCK_BASE) {
+async function createConnection(request: APIRequestContext, baseUrl = MOCK_BASE, prefix = "ui") {
   const res = await request.post("/api/connections", {
-    data: { name: `e2e-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, baseUrl, apiKey: TEST_KEY },
+    data: { name: `e2e-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, baseUrl, prefix, apiKey: TEST_KEY },
   });
   expect(res.status(), await res.text()).toBe(201);
   return (await res.json()).item.id as string;
@@ -171,12 +171,12 @@ test.describe("F04 routed request", () => {
   test("F04-E3 unreachable upstream answers 502", async ({ request }) => {
     await loginRequest(request);
     await setRequire(request, true);
-    const conn = await createConnection(request, "http://127.0.0.1:9/v1");
+    const conn = await createConnection(request, "http://127.0.0.1:9/v1", "dead");
     const key = await createKey(request);
     try {
       const res = await request.post("/v1/chat/completions", {
         headers: chatHeaders(key.secret),
-        data: CHAT_BODY,
+        data: { ...CHAT_BODY, model: "dead/mock-1" },
       });
       expect(res.status()).toBe(502);
       expect((await res.json()).error.code).toBe("upstream_unreachable");

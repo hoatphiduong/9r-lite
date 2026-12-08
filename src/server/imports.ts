@@ -1,7 +1,7 @@
-// Importing OAuth logins that CLI tools already stored on this machine.
-// The files are read locally; tokens are encrypted into provider_connections
-// and never sent back to the dashboard. One import per CLI store: deleting
-// the connection makes the login importable again.
+// Importing OAuth logins and shared CLI tokens that CLI tools already stored
+// on this machine. The files are read locally; tokens are encrypted into
+// provider_connections and never sent back to the dashboard. One import per
+// CLI store: deleting the connection makes the login importable again.
 
 import { Hono } from "hono";
 import { existsSync, readFileSync } from "node:fs";
@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { db } from "./db";
 import { requireSession } from "./auth";
 import { encryptSecret } from "./crypto";
+import { FREEPI_ORIGIN } from "./providers/registry";
 
 type ParsedLogin = {
   accessToken: string;
@@ -22,6 +23,7 @@ type CliDef = {
   id: string;
   label: string;
   provider: string;
+  authType?: "oauth" | "apikey";
   file: (root: string) => string;
   parse: (json: any) => ParsedLogin | null;
 };
@@ -108,6 +110,21 @@ const CLI_DEFS: CliDef[] = [
       };
     },
   },
+  {
+    // The Free-Pi CLI stores a single shared bearer token (not OAuth); it stays
+    // a bearer credential end to end and is only ever sent back to Free-Pi.
+    id: "free-pi",
+    label: "Free-Pi",
+    provider: "free-pi",
+    authType: "apikey",
+    file: (root) =>
+      process.env.FREEPI_CREDENTIALS_PATH || join(root, ".free-pi", "agent", "credentials.json"),
+    parse: (json) => {
+      const token = typeof json?.token === "string" ? json.token.trim() : "";
+      if (!token) return null;
+      return { accessToken: token, expiresAt: jwtExp(token) ?? Date.now() + 90 * 86_400_000 };
+    },
+  },
 ];
 
 const importRoot = () => process.env.IMPORT_ROOT || homedir();
@@ -160,12 +177,36 @@ export function scanCliLogins(): CliScanItem[] {
 }
 
 export type ImportOutcome =
-  | { ok: true; alreadyImported: boolean; item: { id: string; provider: string; name: string; authType: "oauth" } }
+  | {
+      ok: true;
+      alreadyImported: boolean;
+      item: { id: string; provider: string; name: string; authType: "oauth" | "apikey" };
+    }
   | { ok: false; status: number; code: string; message: string };
 
-export function importCliLogin(id: string): ImportOutcome {
+// One authenticated call to /me proves the token is live before we store it.
+// The message is user-facing and never echoes the token.
+async function validateFreePiToken(token: string): Promise<string | null> {
+  try {
+    const res = await fetch(new URL("/me", `${FREEPI_ORIGIN}/`), {
+      headers: { accept: "application/json", authorization: `Bearer ${token}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.status === 401 || res.status === 403) {
+      return "Free-Pi did not accept this token. Sign in with the Free-Pi CLI, then import again.";
+    }
+    if (!res.ok) return `Free-Pi answered HTTP ${res.status} while checking the token.`;
+    return null;
+  } catch {
+    return "Could not reach Free-Pi to check the token. Confirm this machine can reach the API.";
+  }
+}
+
+export async function importCliLogin(id: string): Promise<ImportOutcome> {
   const def = CLI_DEFS.find((d) => d.id === id);
   if (!def) return { ok: false, status: 404, code: "unknown_cli", message: "Unknown CLI tool." };
+  const authType = def.authType ?? "oauth";
 
   const existing = db
     .query("SELECT id, provider, name, auth_type, data FROM provider_connections")
@@ -176,7 +217,12 @@ export function importCliLogin(id: string): ImportOutcome {
         return {
           ok: true,
           alreadyImported: true,
-          item: { id: row.id, provider: row.provider, name: row.name ?? def.label, authType: "oauth" },
+          item: {
+            id: row.id,
+            provider: row.provider,
+            name: row.name ?? def.label,
+            authType: row.auth_type === "apikey" ? "apikey" : "oauth",
+          },
         };
       }
     } catch {
@@ -197,25 +243,36 @@ export function importCliLogin(id: string): ImportOutcome {
   if (!parsed) {
     return { ok: false, status: 400, code: "invalid_credentials", message: "The credential file did not have the expected token fields." };
   }
+  if (def.id === "free-pi") {
+    const rejected = await validateFreePiToken(parsed.accessToken);
+    if (rejected) return { ok: false, status: 400, code: "token_rejected", message: rejected };
+  }
 
   const connectionId = crypto.randomUUID();
   const now = Date.now();
   const name = `${def.label} (imported)`;
-  const data = {
-    kind: "oauth",
-    accessEnc: encryptSecret(parsed.accessToken),
-    refreshEnc: parsed.refreshToken ? encryptSecret(parsed.refreshToken) : undefined,
-    expiresAt: parsed.expiresAt,
-    account: parsed.account,
-    importedFrom: def.id,
-  };
+  const data =
+    authType === "apikey"
+      ? {
+          kind: "apikey",
+          apiKeyEnc: encryptSecret(parsed.accessToken),
+          importedFrom: def.id,
+        }
+      : {
+          kind: "oauth",
+          accessEnc: encryptSecret(parsed.accessToken),
+          refreshEnc: parsed.refreshToken ? encryptSecret(parsed.refreshToken) : undefined,
+          expiresAt: parsed.expiresAt,
+          account: parsed.account,
+          importedFrom: def.id,
+        };
   db.run(
     `INSERT INTO provider_connections
        (id, provider, auth_type, name, priority, is_active, test_status, data, created_at, updated_at)
-     VALUES (?, ?, 'oauth', ?, 100, 1, 'untested', ?, ?, ?)`,
-    [connectionId, def.provider, name, JSON.stringify(data), now, now]
+     VALUES (?, ?, ?, ?, 100, 1, 'untested', ?, ?, ?)`,
+    [connectionId, def.provider, authType, name, JSON.stringify(data), now, now]
   );
-  return { ok: true, alreadyImported: false, item: { id: connectionId, provider: def.provider, name, authType: "oauth" } };
+  return { ok: true, alreadyImported: false, item: { id: connectionId, provider: def.provider, name, authType } };
 }
 
 export const importRoutes = new Hono();
@@ -223,8 +280,8 @@ importRoutes.use("*", requireSession);
 
 importRoutes.get("/scan", (c) => c.json({ items: scanCliLogins() }));
 
-importRoutes.post("/:id", (c) => {
-  const outcome = importCliLogin(c.req.param("id"));
+importRoutes.post("/:id", async (c) => {
+  const outcome = await importCliLogin(c.req.param("id"));
   if (!outcome.ok) {
     return c.json({ error: outcome.code, message: outcome.message }, outcome.status as any);
   }

@@ -34,7 +34,7 @@ The dashboard is served at http://localhost:20128. `JWT_SECRET`, `APP_SECRET` an
 
 Compose publishes the port on 127.0.0.1 only, matching the loopback guidance below; change the `ports` mapping in `docker-compose.yml` if you want LAN access. Data (SQLite database and settings) lives in the `9r-data` Docker volume: `docker compose down` keeps it, `docker compose down -v` deletes it.
 
-The CLI Tools and import features read and write the container's home directory, not the host's. To use them, mount the relevant host config directories into `/home/bun` (for example `-v ~/.codex:/home/bun/.codex`).
+The CLI Tools and import features read and write the container's home directory, not the host's. To use them, mount the relevant host config directories into `/home/bun` (for example `-v ~/.codex:/home/bun/.codex`). For Free-Pi, uncomment the read-only `~/.free-pi` mount in `docker-compose.yml` or set `FREEPI_CREDENTIALS_PATH`.
 
 Tailscale Serve from step 4 works unchanged; it proxies the host's loopback port 20128 into the container.
 

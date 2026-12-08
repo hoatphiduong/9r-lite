@@ -1,6 +1,6 @@
 import { defineConfig } from "@playwright/test";
 
-const BUN = "node_modules\\.bin\\bun.cmd";
+const BUN = process.platform === "win32" ? "node_modules\\.bin\\bun.cmd" : "node_modules/.bin/bun";
 
 export default defineConfig({
   testDir: "./e2e",
@@ -32,6 +32,8 @@ export default defineConfig({
       url: "http://127.0.0.1:20129/v1/models",
       reuseExistingServer: true,
       timeout: 15_000,
+      // Bun auto-loads the project .env, which sets a dev PORT; pin the mock port.
+      env: { ...process.env, PORT: "20129" } as Record<string, string>,
     },
     {
       command: `${BUN} tests/start-test-server.ts`,

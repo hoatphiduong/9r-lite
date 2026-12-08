@@ -3,7 +3,12 @@
 import { createHash } from "node:crypto";
 
 const PORT = Number(process.env.PORT || 20129);
-const mockStats: { chatRequests: number; lastChatBody: unknown } = { chatRequests: 0, lastChatBody: null };
+const mockStats: {
+  chatRequests: number;
+  lastChatBody: unknown;
+  lastChatPath: string | null;
+  pathModels: Record<string, string | null>;
+} = { chatRequests: 0, lastChatBody: null, lastChatPath: null, pathModels: {} };
 
 const enc = new TextEncoder();
 
@@ -93,17 +98,17 @@ Bun.serve({
     const apiKeyOk = req.headers.get("x-api-key") === "test-key";
 
     if (req.method === "GET" && url.pathname === "/__stats") return Response.json(mockStats);
-    if (req.method === "POST" && url.pathname === "/v1/chat/completions") mockStats.chatRequests += 1;
+    if (req.method === "POST" && url.pathname.endsWith("/v1/chat/completions")) mockStats.chatRequests += 1;
 
-    if (req.method === "GET" && url.pathname === "/v1/models") {
+    const vendorModelsPath = /^\/vendor-[a-z0-9-]+\/v1\/models$/.test(url.pathname);
+    if (req.method === "GET" && (url.pathname === "/v1/models" || vendorModelsPath)) {
       if (!bearerOk && !apiKeyOk) return Response.json({ error: "invalid key" }, { status: 401 });
-      return Response.json({
-        object: "list",
-        data: [
-          { id: "mock-1", object: "model" },
-          { id: "mock-claude", object: "model" },
-        ],
-      });
+      const data = [
+        { id: "mock-1", object: "model" },
+        { id: "mock-claude", object: "model" },
+        ...(vendorModelsPath ? [{ id: "deepseek/deepseek-v4.1-flash", object: "model" }] : []),
+      ];
+      return Response.json({ object: "list", data });
     }
 
     if (url.pathname === "/hang/v1/chat/completions" && req.method === "POST") {
@@ -120,10 +125,60 @@ Bun.serve({
       );
     }
 
-    if (url.pathname === "/v1/chat/completions" && req.method === "POST") {
+    // ------------------------------------------------------------ free-pi
+    // /me validates the shared CLI token; /client-version is the catalog; the
+    // chat endpoint requires the CLI's identity headers and the raw model id.
+    if (req.method === "GET" && url.pathname === "/me") {
+      if (req.headers.get("authorization") !== "Bearer fixture-frepi-token") return unauthorized();
+      return Response.json({ handle: "fixture-user", guest: false });
+    }
+    if (req.method === "GET" && url.pathname === "/client-version") {
+      if (req.headers.get("authorization") !== "Bearer fixture-frepi-token") return unauthorized();
+      return Response.json({
+        min: "0.1.0",
+        latest: "0.6.33",
+        models: [
+          { id: "mock-frepi-1", name: "Mock FreePi 1" },
+          { id: "mock-frepi-2", name: "Mock FreePi 2" },
+        ],
+      });
+    }
+    if (req.method === "POST" && url.pathname === "/v1/chat/completions" && req.headers.get("authorization") === "Bearer fixture-frepi-token") {
+      if (!req.headers.get("x-session-id")) {
+        return Response.json({ error: { message: "missing x-session-id" } }, { status: 400 });
+      }
+      if (req.headers.get("x-client-version") !== "0.6.33") {
+        return Response.json({ error: { message: "bad x-client-version" } }, { status: 400 });
+      }
+      const body = (await req.json().catch(() => ({}))) as { model?: string; stream?: boolean };
+      const model = body.model || "mock-frepi-1";
+      mockStats.lastChatBody = body;
+      mockStats.lastChatPath = url.pathname;
+      mockStats.pathModels[url.pathname] = model;
+      if (body.stream) {
+        const chunks = [
+          `data: ${JSON.stringify({ id: "chatcmpl-frepi", object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] })}\n\n`,
+          `data: ${JSON.stringify({ id: "chatcmpl-frepi", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: "pong-frepi" }, finish_reason: null }] })}\n\n`,
+          `data: ${JSON.stringify({ id: "chatcmpl-frepi", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } })}\n\n`,
+          "data: [DONE]\n\n",
+        ];
+        return sse(chunks, 10);
+      }
+      return Response.json({
+        id: "chatcmpl-frepi",
+        object: "chat.completion",
+        model,
+        choices: [{ index: 0, message: { role: "assistant", content: "pong-frepi" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+      });
+    }
+
+    if (url.pathname.endsWith("/v1/chat/completions") && req.method === "POST") {
       if (!bearerOk) return Response.json({ error: "invalid key" }, { status: 401 });
       const body = (await req.json().catch(() => ({}))) as { model?: string; stream?: boolean; messages?: unknown };
       mockStats.lastChatBody = body;
+      mockStats.lastChatPath = url.pathname;
+      mockStats.pathModels[url.pathname] = typeof body.model === "string" ? body.model : null;
       const model = body.model || "mock-1";
 
       // Provider-side "model is off" rejection: 400 about the model, not the

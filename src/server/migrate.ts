@@ -1,6 +1,194 @@
 import type { Database } from "bun:sqlite";
+import { PROVIDERS } from "./providers/registry";
 
-const MIGRATIONS: { key: string; sql: string }[] = [
+type Migration = { key: string; sql: string; run?: (db: Database) => void };
+
+const PREFIX_RE = /^[a-z0-9][a-z0-9-]*$/;
+
+const parseJson = (raw: unknown): Record<string, any> => {
+  try {
+    return JSON.parse(String(raw ?? "{}"));
+  } catch {
+    return {};
+  }
+};
+
+const normalizeBase = (raw: unknown) => String(raw ?? "").replace(/\/+$/, "");
+
+// Legacy compatible endpoints had no prefix. Every endpoint (all key rows that
+// share one base URL) gets a deterministic prefix once, from the first stored
+// name plus the row id when that name is already taken. Combos and aliases are
+// rewritten only when their old model id maps to exactly one endpoint.
+function backfillCompatiblePrefixes(db: Database) {
+  const rows = db
+    .query("SELECT id, provider, name, data FROM provider_connections WHERE provider = 'openai-compatible'")
+    .all() as { id: string; provider: string; name: string | null; data: string }[];
+  if (!rows.length) return;
+
+  const groups = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const base = normalizeBase(parseJson(row.data).baseUrl);
+    const group = groups.get(base) ?? [];
+    group.push(row);
+    groups.set(base, group);
+  }
+
+  const taken = new Set<string>(["openai-compatible", ...PROVIDERS.map((p) => p.id)]);
+  for (const node of db.query("SELECT prefix FROM provider_nodes").all() as { prefix: string }[]) taken.add(node.prefix);
+  for (const alias of db.query("SELECT alias FROM aliases").all() as { alias: string }[]) taken.add(alias.alias);
+  for (const combo of db.query("SELECT name FROM combos").all() as { name: string }[]) taken.add(combo.name);
+
+  const prefixOfBase = new Map<string, string>();
+  for (const [base, group] of groups) {
+    for (const row of group) {
+      const prefix = parseJson(row.data).prefix;
+      if (typeof prefix === "string" && PREFIX_RE.test(prefix) && !taken.has(prefix)) {
+        prefixOfBase.set(base, prefix);
+        taken.add(prefix);
+        break;
+      }
+    }
+  }
+
+  const slug = (name: string | null) => {
+    const cleaned = String(name ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32)
+      .replace(/-+$/, "");
+    return PREFIX_RE.test(cleaned) ? cleaned : "endpoint";
+  };
+
+  for (const [base, group] of groups) {
+    if (prefixOfBase.has(base)) continue;
+    const named = group.find((row) => row.name && row.name.trim()) ?? group[0];
+    const idPart = named.id.replace(/[^a-z0-9]/gi, "").toLowerCase();
+    const baseSlug = slug(named.name);
+    let candidate = baseSlug;
+    if (taken.has(candidate)) {
+      candidate = `${baseSlug}-${idPart.slice(0, 4) || "row"}`;
+      for (let len = 6; taken.has(candidate) && len <= Math.max(6, idPart.length); len += 2) {
+        candidate = `${baseSlug}-${idPart.slice(0, len)}`;
+      }
+      let n = 2;
+      while (taken.has(candidate)) candidate = `${baseSlug}-${idPart.slice(0, 4) || "row"}-${n++}`;
+    }
+    prefixOfBase.set(base, candidate);
+    taken.add(candidate);
+  }
+
+  for (const [base, group] of groups) {
+    const prefix = prefixOfBase.get(base)!;
+    for (const row of group) {
+      const data = parseJson(row.data);
+      if (data.prefix === prefix) continue;
+      data.prefix = prefix;
+      db.run("UPDATE provider_connections SET data = ? WHERE id = ?", [JSON.stringify(data), row.id]);
+    }
+  }
+
+  // Model id -> endpoint index, built from each endpoint's last synced lists.
+  const connBase = new Map<string, string>();
+  for (const row of rows) connBase.set(row.id, normalizeBase(parseJson(row.data).baseUrl));
+  const connIdsOfBase = new Map<string, string[]>();
+  const modelsOfBase = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const base = connBase.get(row.id)!;
+    connIdsOfBase.set(base, [...(connIdsOfBase.get(base) ?? []), row.id]);
+    if (!modelsOfBase.has(base)) modelsOfBase.set(base, new Set());
+  }
+  const synced = db
+    .query("SELECT connection_id, data FROM connection_models WHERE error IS NULL")
+    .all() as { connection_id: string; data: string }[];
+  for (const sync of synced) {
+    const base = connBase.get(sync.connection_id);
+    if (!base) continue;
+    let list: { id?: unknown }[] = [];
+    try {
+      list = JSON.parse(sync.data ?? "[]");
+    } catch {
+      list = [];
+    }
+    for (const model of list) {
+      const id = String(model?.id ?? "");
+      if (id) modelsOfBase.get(base)!.add(id);
+    }
+  }
+
+  const registryModels = new Set(PROVIDERS.flatMap((p) => p.models.map((m) => m.id)));
+  const aliasNames = new Set((db.query("SELECT alias FROM aliases").all() as { alias: string }[]).map((a) => a.alias));
+  const comboNames = new Set((db.query("SELECT name FROM combos").all() as { name: string }[]).map((c) => c.name));
+
+  const mapRef = (ref: string): { base: string; model: string } | null => {
+    let model = "";
+    if (ref.startsWith("openai-compatible/")) {
+      model = ref.slice("openai-compatible/".length);
+    } else if (!ref.includes("/") && !registryModels.has(ref) && !aliasNames.has(ref) && !comboNames.has(ref)) {
+      model = ref;
+    }
+    if (!model) return null;
+    const bases = [...modelsOfBase.entries()].filter(([, models]) => models.has(model)).map(([base]) => base);
+    return bases.length === 1 ? { base: bases[0], model } : null;
+  };
+
+  const combos = db.query("SELECT id, models, model_connections FROM combos").all() as {
+    id: string;
+    models: string;
+    model_connections: string | null;
+  }[];
+  for (const combo of combos) {
+    let models: string[] = [];
+    try {
+      models = JSON.parse(combo.models ?? "[]");
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(models) || !models.length) continue;
+    let pins: (string | null)[] = [];
+    try {
+      const parsed = JSON.parse(combo.model_connections ?? "[]");
+      if (Array.isArray(parsed)) pins = parsed;
+    } catch {
+      pins = [];
+    }
+    let changed = false;
+    const nextModels = models.map((ref, index) => {
+      if (typeof ref !== "string") return ref;
+      const mapped = mapRef(ref);
+      if (!mapped) return ref;
+      const prefix = prefixOfBase.get(mapped.base)!;
+      const pinned = pins[index];
+      const connIds = connIdsOfBase.get(mapped.base) ?? [];
+      let nextPin: string | null = pinned && connIds.includes(pinned) ? pinned : null;
+      if (!nextPin && connIds.length === 1) nextPin = connIds[0];
+      if (pins[index] !== nextPin) {
+        pins[index] = nextPin;
+        changed = true;
+      }
+      const nextRef = `${prefix}/${mapped.model}`;
+      if (nextRef !== ref) changed = true;
+      return nextRef;
+    });
+    if (!changed) continue;
+    const padded = models.map((_, index) => pins[index] ?? null);
+    db.run("UPDATE combos SET models = ?, model_connections = ?, updated_at = ? WHERE id = ?", [
+      JSON.stringify(nextModels),
+      JSON.stringify(padded),
+      Date.now(),
+      combo.id,
+    ]);
+  }
+
+  for (const alias of db.query("SELECT alias, target FROM aliases").all() as { alias: string; target: string }[]) {
+    const mapped = mapRef(alias.target);
+    if (!mapped) continue;
+    const nextTarget = `${prefixOfBase.get(mapped.base)!}/${mapped.model}`;
+    db.run("UPDATE aliases SET target = ?, updated_at = ? WHERE alias = ?", [nextTarget, Date.now(), alias.alias]);
+  }
+}
+
+const MIGRATIONS: Migration[] = [
   {
     key: "001-m0",
     sql: `
@@ -226,6 +414,11 @@ const MIGRATIONS: { key: string; sql: string }[] = [
     key: "009-quota-headroom-routing",
     sql: `ALTER TABLE settings ADD COLUMN quota_headroom INTEGER NOT NULL DEFAULT 0;`,
   },
+  {
+    key: "010-compatible-endpoint-prefixes",
+    sql: "",
+    run: backfillCompatiblePrefixes,
+  },
 ];
 
 export function runMigrations(db: Database) {
@@ -235,7 +428,8 @@ export function runMigrations(db: Database) {
   for (const m of MIGRATIONS) {
     if (seen.has(m.key)) continue;
     db.transaction(() => {
-      db.exec(m.sql);
+      if (m.sql) db.exec(m.sql);
+      if (m.run) m.run(db);
       db.run("INSERT INTO schema_migrations (key, value) VALUES (?, ?)", [m.key, String(Date.now())]);
     })();
     console.log(`[9r-lite] migration applied: ${m.key}`);

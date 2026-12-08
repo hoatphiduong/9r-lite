@@ -44,6 +44,20 @@ const PREFIX_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 
 const COLUMNS = "id, type, name, prefix, base_url, data, is_active, created_at";
 
+// A node prefix must not shadow an OpenAI-compatible endpoint prefix.
+function compatiblePrefixTaken(prefix: string): boolean {
+  const rows = db.query("SELECT data FROM provider_connections WHERE provider = 'openai-compatible'").all() as {
+    data: string;
+  }[];
+  return rows.some((row) => {
+    try {
+      return JSON.parse(row.data ?? "{}").prefix === prefix;
+    } catch {
+      return false;
+    }
+  });
+}
+
 export const nodesRoutes = new Hono();
 nodesRoutes.use("*", requireSession);
 
@@ -74,7 +88,7 @@ nodesRoutes.post("/", async (c) => {
   }
   const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
   if (!apiKey) return c.json({ error: "api_key_required", message: "API key is required." }, 400);
-  if (db.query("SELECT 1 FROM provider_nodes WHERE prefix = ?").get(prefix)) {
+  if (db.query("SELECT 1 FROM provider_nodes WHERE prefix = ?").get(prefix) || compatiblePrefixTaken(prefix)) {
     return c.json({ error: "prefix_taken", message: `“${prefix}” is already in use.` }, 409);
   }
 
@@ -105,7 +119,10 @@ nodesRoutes.patch("/:id", async (c) => {
     if (!PREFIX_RE.test(prefix)) {
       return c.json({ error: "invalid_prefix", message: "Prefix must start with a letter or digit and use letters, digits, - or _." }, 400);
     }
-    if (db.query("SELECT 1 FROM provider_nodes WHERE prefix = ? AND id != ?").get(prefix, id)) {
+    if (
+      db.query("SELECT 1 FROM provider_nodes WHERE prefix = ? AND id != ?").get(prefix, id) ||
+      compatiblePrefixTaken(prefix)
+    ) {
       return c.json({ error: "prefix_taken", message: `“${prefix}” is already in use.` }, 409);
     }
     nextPrefix = prefix;

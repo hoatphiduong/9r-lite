@@ -36,8 +36,10 @@ export type Plan = {
   requestedModel: string;
   combo: string | null;
   strategy: "fallback" | "roundrobin" | "smart";
-  targets: { provider: string; model: string; connectionId?: string }[];
+  targets: { provider: string; model: string; connectionId?: string; prefix?: string }[];
 };
+
+type Target = Plan["targets"][number];
 
 export type RouteCandidate = {
   provider: string;
@@ -79,6 +81,39 @@ function parseModelRef(model: string): { provider: string; model: string } | nul
   return { provider: model.slice(0, idx), model: model.slice(idx + 1) };
 }
 
+function connData(conn: ConnRow): Record<string, any> {
+  try {
+    return JSON.parse(conn.data);
+  } catch {
+    return {};
+  }
+}
+
+/** The public endpoint prefix stored on an openai-compatible connection, if any. */
+export function connPrefix(conn: ConnRow): string | null {
+  if (conn.provider !== "openai-compatible") return null;
+  const prefix = connData(conn).prefix;
+  return typeof prefix === "string" && prefix ? prefix : null;
+}
+
+/** Active openai-compatible connections that belong to one endpoint prefix. */
+export function connectionsForPrefix(prefix: string): ConnRow[] {
+  return (
+    db
+      .query(
+        "SELECT * FROM provider_connections WHERE provider = 'openai-compatible' AND is_active = 1 ORDER BY priority ASC, created_at ASC"
+      )
+      .all() as ConnRow[]
+  ).filter((conn) => connPrefix(conn) === prefix);
+}
+
+/** Any stored connection (active or paused) carrying the prefix. */
+export function prefixExists(prefix: string): boolean {
+  return (
+    db.query("SELECT * FROM provider_connections WHERE provider = 'openai-compatible'").all() as ConnRow[]
+  ).some((conn) => connPrefix(conn) === prefix);
+}
+
 function resourcesFor(providerId: string) {
   if (providerId === "openai-compatible") {
     return (db
@@ -99,7 +134,7 @@ export function resolveModel(
   model: string,
   depth = 0,
   advanceRoundRobin = true
-): { combo: string | null; strategy: Plan["strategy"]; targets: { provider: string; model: string; connectionId?: string }[] } {
+): { combo: string | null; strategy: Plan["strategy"]; targets: Target[] } {
   if (depth > 3) return { combo: null, strategy: "fallback", targets: [] };
 
   const aliasTarget = getAlias(model);
@@ -123,7 +158,7 @@ export function resolveModel(
       modelConnections = [];
     }
     const strategy = combo.strategy === "roundrobin" || combo.strategy === "smart" ? combo.strategy : "fallback";
-    const targets: { provider: string; model: string; connectionId?: string }[] = [];
+    const targets: Target[] = [];
     for (const [index, inner] of models.entries()) {
       const resolved = resolveModel(inner, depth + 1, advanceRoundRobin);
       const innerTargets = resolved.strategy === "smart" ? stablePriceSort(resolved.targets) : resolved.targets;
@@ -131,7 +166,11 @@ export function resolveModel(
         const connectionId = t.provider === "openai-compatible" && typeof modelConnections[index] === "string"
           ? modelConnections[index]!
           : t.connectionId;
-        if (!targets.some((x) => x.provider === t.provider && x.model === t.model && x.connectionId === connectionId)) {
+        if (
+          !targets.some(
+            (x) => x.provider === t.provider && x.model === t.model && x.connectionId === connectionId && x.prefix === t.prefix
+          )
+        ) {
           targets.push({ ...t, ...(connectionId ? { connectionId } : {}) });
         }
       }
@@ -146,6 +185,20 @@ export function resolveModel(
       return { combo: combo.name, strategy, targets: stablePriceSort(targets) };
     }
     return { combo: combo.name, strategy, targets };
+  }
+
+  // An endpoint prefix wins over provider parsing: `vendor-a/model` names one
+  // OpenAI-compatible endpoint, and only that endpoint's connections may serve it.
+  const slash = model.indexOf("/");
+  if (slash > 0) {
+    const prefix = model.slice(0, slash);
+    const upstream = model.slice(slash + 1);
+    if (upstream && connectionsForPrefix(prefix).length) {
+      return { combo: null, strategy: "fallback", targets: [{ provider: "openai-compatible", model: upstream, prefix }] };
+    }
+    if (prefixExists(prefix)) {
+      return { combo: null, strategy: "fallback", targets: [] };
+    }
   }
 
   const parsed = parseModelRef(model);
@@ -166,8 +219,8 @@ export function resolveModel(
   }
 
   // Bare model id: first registry provider whose catalog lists it and which has
-  // an active connection; then any connected provider (upstream may know it);
-  // then the M0 openai-compatible connection.
+  // an active connection; then any connected provider (upstream may know it).
+  // OpenAI-compatible models are only reachable through their endpoint prefix.
   const withResources = PROVIDERS.filter((p) => p.models.some((m) => m.id === model) && resourcesFor(p.id));
   if (withResources.length) {
     return {
@@ -179,9 +232,6 @@ export function resolveModel(
   const connected = PROVIDERS.filter((p) => resourcesFor(p.id));
   if (connected.length) {
     return { combo: null, strategy: "fallback", targets: connected.map((p) => ({ provider: p.id, model })) };
-  }
-  if (resourcesFor("openai-compatible")) {
-    return { combo: null, strategy: "fallback", targets: [{ provider: "openai-compatible", model }] };
   }
   return { combo: null, strategy: "fallback", targets: [] };
 }
@@ -478,7 +528,7 @@ export function previewRoute(model: string): { plan: Plan; candidates: RouteCand
 
   const push = (target: Plan["targets"][number], conn: ConnRow | null, reason: RouteCandidate["reason"]) => {
     const connectionId = conn?.id ?? target.connectionId ?? null;
-    const key = `${target.provider}|${target.model}|${connectionId ?? ""}`;
+    const key = `${target.provider}|${target.model}|${target.prefix ?? ""}|${connectionId ?? ""}`;
     if (conn && seen.has(key)) return;
     if (conn) seen.add(key);
     candidates.push({
@@ -506,12 +556,15 @@ export function previewRoute(model: string): { plan: Plan; candidates: RouteCand
       ? target.provider === "openai-compatible"
         ? providerConnections.filter((conn) => conn.id === target.connectionId)
         : []
-      : providerConnections;
+      : target.prefix
+        ? providerConnections.filter((conn) => connPrefix(conn) === target.prefix)
+        : providerConnections;
     if (conns.length === 0) {
       push(target, null, "paused");
       continue;
     }
-    const ordered = target.connectionId ? conns : orderedConnections(target.provider, target.model, conns);
+    const routeKey = target.prefix ? `${target.prefix}/${target.model}` : target.model;
+    const ordered = target.connectionId ? conns : orderedConnections(target.provider, routeKey, conns);
     for (const conn of ordered) {
       const reason: RouteCandidate["reason"] = disabled
         ? "paused"

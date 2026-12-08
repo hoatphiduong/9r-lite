@@ -97,14 +97,16 @@ for (const conn of existing.data?.items ?? []) {
     conn.name === "E2E anthropic" ||
     conn.name === "E2E sticky B" ||
     conn.name === "E2E pinned B" ||
-    ["claude", "codex", "kiro", "antigravity"].includes(conn.provider)
+    conn.name === "E2E vendor A" ||
+    conn.name === "E2E vendor B" ||
+    ["claude", "codex", "kiro", "antigravity", "free-pi"].includes(conn.provider)
   ) {
     await json(`/api/connections/${conn.id}`, { method: "DELETE", cookie });
   }
 }
 const existingKeys = await json("/api/keys", { cookie });
 for (const key of existingKeys.data?.items ?? []) {
-  if (key.name === "E2E key" || key.name === "E2E restricted") {
+  if (key.name === "E2E key" || key.name === "E2E restricted" || key.name === "E2E vendor key") {
     await json(`/api/keys/${key.id}`, { method: "DELETE", cookie });
   }
 }
@@ -124,6 +126,7 @@ const conn = await json("/api/connections", {
     name: "E2E mock upstream",
     baseUrl: `${MOCK_BASE}/v1`,
     apiKey: "test-key",
+    prefix: "e2e",
   }),
 });
 check("connection created", conn.status === 201, conn.data);
@@ -143,7 +146,7 @@ const noAuth = await fetch(`${BASE}/v1/chat/completions`, {
 });
 check("missing key rejected", noAuth.status === 401, noAuth.status);
 
-const chatBody = { model: "mock-1", messages: [{ role: "user", content: "ping" }] };
+const chatBody = { model: "e2e/mock-1", messages: [{ role: "user", content: "ping" }] };
 const chat = await json("/v1/chat/completions", {
   method: "POST",
   headers: { authorization: `Bearer ${plaintextKey}` },
@@ -155,7 +158,7 @@ const toolText = `${"start line\n".repeat(300)}\n\`\`\`ts\nconst preserveExact =
 const localCompression = await json("/v1/chat/completions", {
   method: "POST",
   headers: { authorization: `Bearer ${plaintextKey}`, "x-9r-compression": "local" },
-  body: JSON.stringify({ model: "mock-1", messages: [{ role: "tool", content: toolText }] }),
+  body: JSON.stringify({ model: "e2e/mock-1", messages: [{ role: "tool", content: toolText }] }),
 });
 const localStats = await (await fetch(`${MOCK_BASE}/__stats`)).json() as any;
 const localToolText = localStats.lastChatBody?.messages?.[0]?.content ?? "";
@@ -167,7 +170,7 @@ check(
 const bypassCompression = await json("/v1/chat/completions", {
   method: "POST",
   headers: { authorization: `Bearer ${plaintextKey}`, "x-9r-compression": "off" },
-  body: JSON.stringify({ model: "mock-1", messages: [{ role: "tool", content: "unchanged-tool-output" }] }),
+  body: JSON.stringify({ model: "e2e/mock-1", messages: [{ role: "tool", content: "unchanged-tool-output" }] }),
 });
 const bypassStats = await (await fetch(`${MOCK_BASE}/__stats`)).json() as any;
 check(
@@ -254,17 +257,17 @@ check("aborted stream recorded", abortedRow?.status === "aborted", abortedRow);
   const hangConn = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "E2E hanging upstream", baseUrl: `${MOCK_BASE}/hang/v1`, apiKey: "test-key" }),
+    body: JSON.stringify({ name: "E2E hanging upstream", baseUrl: `${MOCK_BASE}/hang/v1`, apiKey: "test-key", prefix: "e2e-hang" }),
   });
   const quotaConn = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "E2E exhausted quota upstream", baseUrl: `${MOCK_BASE}/quota/v1`, apiKey: "test-key" }),
+    body: JSON.stringify({ name: "E2E exhausted quota upstream", baseUrl: `${MOCK_BASE}/quota/v1`, apiKey: "test-key", prefix: "e2e-quota" }),
   });
   const rateConn = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "E2E rate limited upstream", baseUrl: `${MOCK_BASE}/rate/v1`, apiKey: "test-key" }),
+    body: JSON.stringify({ name: "E2E rate limited upstream", baseUrl: `${MOCK_BASE}/rate/v1`, apiKey: "test-key", prefix: "e2e-rate" }),
   });
   const send = () =>
     json("/v1/chat/completions", {
@@ -327,12 +330,160 @@ check("aborted stream recorded", abortedRow?.status === "aborted", abortedRow);
   );
 }
 
+// ---------------------------------------------------------------- M4: endpoint prefixes
+// Two compatible endpoints report the same upstream model id; each endpoint
+// keeps its own prefix so the public ids stay distinguishable and requests
+// land on exactly the endpoint the caller named.
+{
+  const vendorA = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({
+      name: "E2E vendor A",
+      baseUrl: `${MOCK_BASE}/vendor-a/v1`,
+      apiKey: "test-key",
+      prefix: "vendor-a",
+    }),
+  });
+  const vendorB = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({
+      name: "E2E vendor B",
+      baseUrl: `${MOCK_BASE}/vendor-b/v1`,
+      apiKey: "test-key",
+      prefix: "vendor-b",
+    }),
+  });
+  const vendorAId = vendorA.data?.item?.id ?? "";
+  const vendorBId = vendorB.data?.item?.id ?? "";
+  check(
+    "compatible connections keep their prefix",
+    vendorA.status === 201 &&
+      vendorB.status === 201 &&
+      vendorA.data?.item?.prefix === "vendor-a" &&
+      vendorB.data?.item?.prefix === "vendor-b",
+    { a: vendorA.data, b: vendorB.data }
+  );
+
+  const testedA = await json(`/api/connections/${vendorAId}/test`, { method: "POST", cookie });
+  const testedB = await json(`/api/connections/${vendorBId}/test`, { method: "POST", cookie });
+  check("vendor endpoints answer their test", testedA.data?.ok === true && testedB.data?.ok === true, { testedA: testedA.data, testedB: testedB.data });
+
+  const shared = "deepseek/deepseek-v4.1-flash";
+  const available = await json("/api/connections/available-models", { cookie });
+  const groupA = (available.data?.items ?? []).find((g: any) => g.connectionId === vendorAId);
+  const groupB = (available.data?.items ?? []).find((g: any) => g.connectionId === vendorBId);
+  check(
+    "available models use the endpoint prefix",
+    groupA?.models?.includes(`vendor-a/${shared}`) &&
+      groupB?.models?.includes(`vendor-b/${shared}`) &&
+      !groupA?.models?.includes(shared) &&
+      !groupB?.models?.includes(shared),
+    { groupA, groupB }
+  );
+
+  const modelsRes = await json("/v1/models", { headers: { authorization: `Bearer ${plaintextKey}` } });
+  const modelIds = (modelsRes.data?.data ?? []).map((m: any) => m.id);
+  check(
+    "models list exposes both prefixed ids",
+    modelIds.includes(`vendor-a/${shared}`) && modelIds.includes(`vendor-b/${shared}`),
+    modelIds
+  );
+
+  const viaA = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: `vendor-a/${shared}`, messages: [{ role: "user", content: "ping" }] }),
+  });
+  const viaB = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: `vendor-b/${shared}`, messages: [{ role: "user", content: "ping" }] }),
+  });
+  check("both prefixed models route", viaA.status === 200 && viaB.status === 200, { a: viaA.data, b: viaB.data });
+  const mockStats = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
+  check(
+    "each endpoint receives the unprefixed upstream model",
+    mockStats.pathModels?.["/vendor-a/v1/chat/completions"] === shared &&
+      mockStats.pathModels?.["/vendor-b/v1/chat/completions"] === shared,
+    mockStats.pathModels
+  );
+
+  const vendorKey = await json("/api/keys", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({
+      name: "E2E vendor key",
+      accessRestricted: true,
+      accessAllow: [`vendor-a/${shared}`],
+    }),
+  });
+  const vendorKeyId = vendorKey.data?.item?.id ?? "";
+  const vendorKeyPlain = vendorKey.data?.key as string;
+  check("vendor-scoped key created", vendorKey.status === 201 && typeof vendorKeyPlain === "string", vendorKey.data?.item);
+
+  const allowed = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${vendorKeyPlain}` },
+    body: JSON.stringify({ model: `vendor-a/${shared}`, messages: [{ role: "user", content: "ping" }] }),
+  });
+  const denied = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${vendorKeyPlain}` },
+    body: JSON.stringify({ model: `vendor-b/${shared}`, messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "allowlist is scoped to the public id, not the upstream model",
+    allowed.status === 200 && denied.status === 403 && denied.data?.error?.code === "model_not_allowed",
+    { allowed: allowed.status, denied: denied.data }
+  );
+
+  const missingPrefix = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "E2E vendor C", baseUrl: `${MOCK_BASE}/vendor-c/v1`, apiKey: "test-key" }),
+  });
+  check(
+    "a new compatible connection requires a prefix",
+    missingPrefix.status === 400 && missingPrefix.data?.error === "prefix_required",
+    missingPrefix.data
+  );
+
+  const reusedPrefix = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({
+      name: "E2E vendor D",
+      baseUrl: `${MOCK_BASE}/vendor-d/v1`,
+      apiKey: "test-key",
+      prefix: "vendor-a",
+    }),
+  });
+  check(
+    "a prefix cannot point at a second base URL",
+    reusedPrefix.status === 400 && reusedPrefix.data?.error === "prefix_in_use",
+    reusedPrefix.data
+  );
+
+  await json(`/api/keys/${vendorKeyId}`, { method: "DELETE", cookie });
+  await json(`/api/connections/${vendorAId}`, { method: "DELETE", cookie });
+  await json(`/api/connections/${vendorBId}`, { method: "DELETE", cookie });
+  // Until prefix validation rejects them, the C/D attempts may have created rows.
+  const leftovers = await json("/api/connections", { cookie });
+  for (const item of leftovers.data?.items ?? []) {
+    if (item.name === "E2E vendor C" || item.name === "E2E vendor D") {
+      await json(`/api/connections/${item.id}`, { method: "DELETE", cookie });
+    }
+  }
+}
+
 // ---------------------------------------------------------------- M1: Claude surface
 {
   const msg = await json("/v1/messages", {
     method: "POST",
     headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({ model: "mock-1", max_tokens: 64, messages: [{ role: "user", content: "ping" }] }),
+    body: JSON.stringify({ model: "e2e/mock-1", max_tokens: 64, messages: [{ role: "user", content: "ping" }] }),
   });
   check(
     "claude surface JSON",
@@ -348,7 +499,7 @@ check("aborted stream recorded", abortedRow?.status === "aborted", abortedRow);
   const msgStream = await fetch(`${BASE}/v1/messages`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({ model: "mock-1", max_tokens: 64, stream: true, messages: [{ role: "user", content: "ping" }] }),
+    body: JSON.stringify({ model: "e2e/mock-1", max_tokens: 64, stream: true, messages: [{ role: "user", content: "ping" }] }),
   });
   const msgStreamText = await msgStream.text();
   check(
@@ -364,7 +515,7 @@ check("aborted stream recorded", abortedRow?.status === "aborted", abortedRow);
   const xkey = await json("/v1/messages", {
     method: "POST",
     headers: { "x-api-key": plaintextKey },
-    body: JSON.stringify({ model: "mock-1", max_tokens: 64, messages: [{ role: "user", content: "ping" }] }),
+    body: JSON.stringify({ model: "e2e/mock-1", max_tokens: 64, messages: [{ role: "user", content: "ping" }] }),
   });
   check("claude surface accepts x-api-key", xkey.status === 200 && xkey.data?.content?.[0]?.text === "pong", xkey.status);
 
@@ -426,9 +577,9 @@ let failNodeId = "";
   const put = await json("/api/aliases/e2e-alias", {
     method: "PUT",
     cookie,
-    body: JSON.stringify({ target: "openai-compatible/mock-1" }),
+    body: JSON.stringify({ target: "e2e/mock-1" }),
   });
-  check("alias saved", put.status === 200 && put.data?.item?.target === "openai-compatible/mock-1", put.data);
+  check("alias saved", put.status === 200 && put.data?.item?.target === "e2e/mock-1", put.data);
 
   const cycleB = await json("/api/aliases/e2e-alias-b", {
     method: "PUT",
@@ -444,7 +595,7 @@ let failNodeId = "";
   const aliasRow = (aliasList.data?.items ?? []).find((r: any) => r.alias === "e2e-alias");
   check(
     "alias cycles are rejected without changing the alias",
-    cycleB.status === 200 && cycleA.status === 400 && aliasRow?.target === "openai-compatible/mock-1",
+    cycleB.status === 200 && cycleA.status === 400 && aliasRow?.target === "e2e/mock-1",
     { cycleB: cycleB.status, cycleA: cycleA.status, alias: aliasRow }
   );
 
@@ -466,7 +617,7 @@ let failNodeId = "";
   const combo = await json("/api/combos", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "e2e-combo", strategy: "fallback", models: ["e2efail/mock-1", "openai-compatible/mock-1"] }),
+    body: JSON.stringify({ name: "e2e-combo", strategy: "fallback", models: ["e2efail/mock-1", "e2e/mock-1"] }),
   });
   check("combo created", combo.status === 201, combo.data);
   comboId = combo.data?.item?.id ?? "";
@@ -535,7 +686,7 @@ let failNodeId = "";
   const pinnedConnection = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "E2E pinned B", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key" }),
+    body: JSON.stringify({ name: "E2E pinned B", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key", prefix: "e2e" }),
   });
   const pinnedConnectionId = pinnedConnection.data?.item?.id as string;
   const pinnedCombo = await json("/api/combos", {
@@ -544,11 +695,11 @@ let failNodeId = "";
     body: JSON.stringify({
       name: "e2e-pinned-combo",
       strategy: "fallback",
-      models: ["openai-compatible/mock-1"],
+      models: ["e2e/mock-1"],
       modelConnections: [pinnedConnectionId],
     }),
   });
-  check("pinned combo stores valid model ref and connection", pinnedCombo.status === 201 && pinnedCombo.data?.item?.models?.[0] === "openai-compatible/mock-1" && pinnedCombo.data?.item?.modelConnections?.[0] === pinnedConnectionId, pinnedCombo.data);
+  check("pinned combo stores valid model ref and connection", pinnedCombo.status === 201 && pinnedCombo.data?.item?.models?.[0] === "e2e/mock-1" && pinnedCombo.data?.item?.modelConnections?.[0] === pinnedConnectionId, pinnedCombo.data);
   const pinnedRequest = await json("/v1/chat/completions", {
     method: "POST",
     headers: { authorization: `Bearer ${plaintextKey}` },
@@ -579,7 +730,7 @@ let offComboId = "";
     body: JSON.stringify({
       name: "e2e-off-combo",
       strategy: "fallback",
-      models: ["openai-compatible/mock-off", "openai-compatible/mock-1"],
+      models: ["e2e/mock-off", "e2e/mock-1"],
     }),
   });
   check("off combo created", combo.status === 201, combo.data);
@@ -599,7 +750,7 @@ let offComboId = "";
   const direct = await json("/v1/chat/completions", {
     method: "POST",
     headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({ model: "openai-compatible/mock-off", messages: [{ role: "user", content: "ping" }] }),
+    body: JSON.stringify({ model: "e2e/mock-off", messages: [{ role: "user", content: "ping" }] }),
   });
   check(
     "request-scoped 400 reaches the client with the upstream message",
@@ -978,7 +1129,7 @@ let codexChats = 0;
   const second = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "E2E sticky B", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key" }),
+    body: JSON.stringify({ name: "E2E sticky B", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key", prefix: "e2e" }),
   });
   const secondId = second.data?.item?.id ?? "";
   check("second openai-compatible connection added", second.status === 201 && !!secondId, second.data);
@@ -1034,7 +1185,7 @@ let restrictedKeyId = "";
   const denied = await json("/v1/chat/completions", {
     method: "POST",
     headers: { authorization: `Bearer ${rk}` },
-    body: JSON.stringify({ model: "mock-1", messages: [{ role: "user", content: "ping" }] }),
+    body: JSON.stringify({ model: "e2e/mock-1", messages: [{ role: "user", content: "ping" }] }),
   });
   check(
     "allowlist blocks other models",
@@ -1048,19 +1199,19 @@ let restrictedKeyId = "";
   await json(`/api/keys/${restrictedKeyId}`, {
     method: "PATCH",
     cookie,
-    body: JSON.stringify({ accessAllow: ["openai-compatible/mock-1"] }),
+    body: JSON.stringify({ accessAllow: ["e2e/mock-1"] }),
   });
   const allowed = await json("/v1/chat/completions", {
     method: "POST",
     headers: { authorization: `Bearer ${rk}` },
-    body: JSON.stringify({ model: "openai-compatible/mock-1", messages: [{ role: "user", content: "ping" }] }),
+    body: JSON.stringify({ model: "e2e/mock-1", messages: [{ role: "user", content: "ping" }] }),
   });
   check("allowlist patch opens the model", allowed.status === 200 && allowed.data?.choices?.[0]?.message?.content === "pong", allowed.data);
 
   await json(`/api/keys/${restrictedKeyId}`, {
     method: "PATCH",
     cookie,
-    body: JSON.stringify({ accessAllow: ["openai-compatible/mock-1"] }),
+    body: JSON.stringify({ accessAllow: ["e2e/mock-1"] }),
   });
   const partiallyAllowedCombo = await json("/v1/chat/completions", {
     method: "POST",
@@ -1358,7 +1509,7 @@ check("node created", node.status === 201, node.data);
   const created = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "Sync test", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key" }),
+    body: JSON.stringify({ name: "Sync test", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key", prefix: "e2e" }),
   });
   const id = created.data?.item?.id ?? "";
   const models = await json(`/api/connections/${id}/models`, { cookie });
@@ -1379,7 +1530,7 @@ check("node created", node.status === 201, node.data);
   const badConn = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "Sync fail", baseUrl: `${MOCK_BASE}/v1`, apiKey: "bad-key" }),
+    body: JSON.stringify({ name: "Sync fail", baseUrl: `${MOCK_BASE}/v1`, apiKey: "bad-key", prefix: "e2e" }),
   });
   const badModels = await json(`/api/connections/${badConn.data?.item?.id}/models`, { cookie });
   check(
@@ -1397,7 +1548,7 @@ check("node created", node.status === 201, node.data);
   const created = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "Picker test", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key" }),
+    body: JSON.stringify({ name: "Picker test", baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key", prefix: "e2e" }),
   });
   const id = created.data?.item?.id ?? "";
   check("picker connection added", created.status === 201 && !!id, created.data);
@@ -1418,15 +1569,15 @@ check("node created", node.status === 201, node.data);
     "a passing test offers its live model list",
     group?.provider === "openai-compatible" &&
       Array.isArray(group?.models) &&
-      group.models.includes("mock-1") &&
-      group.models.includes("mock-claude"),
+      group.models.includes("e2e/mock-1") &&
+      group.models.includes("e2e/mock-claude"),
     group
   );
 
   const bad = await json("/api/connections", {
     method: "POST",
     cookie,
-    body: JSON.stringify({ name: "Picker fail", baseUrl: `${MOCK_BASE}/v1`, apiKey: "bad-key" }),
+    body: JSON.stringify({ name: "Picker fail", baseUrl: `${MOCK_BASE}/v1`, apiKey: "bad-key", prefix: "e2e" }),
   });
   const badId = bad.data?.item?.id ?? "";
   const badTest = await json(`/api/connections/${badId}/test`, { method: "POST", cookie });
@@ -1448,7 +1599,7 @@ check("node created", node.status === 201, node.data);
     const res = await json("/api/connections", {
       method: "POST",
       cookie,
-      body: JSON.stringify({ name, baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key" }),
+      body: JSON.stringify({ name, baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key", prefix: "e2e" }),
     });
     return res.data?.item?.id ?? "";
   };
@@ -1550,7 +1701,7 @@ check("node created", node.status === 201, node.data);
     const res = await json("/api/connections", {
       method: "POST",
       cookie,
-      body: JSON.stringify({ name, baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key", priority }),
+      body: JSON.stringify({ name, baseUrl: `${MOCK_BASE}/v1`, apiKey: "test-key", prefix: "e2e", priority }),
     });
     const id = res.data?.item?.id as string;
     await json(`/api/connections/${id}`, { method: "PATCH", cookie, body: JSON.stringify({ priority }) });
@@ -1681,6 +1832,113 @@ check("node created", node.status === 201, node.data);
   check("imported connection can be removed", removed.status === 200, removed.status);
 }
 
+// ---------------------------------------------------------------- M4: Free-Pi import
+{
+  const scan = await json("/api/import/scan", { cookie });
+  const item = (scan.data?.items ?? []).find((i: any) => i.id === "free-pi");
+  check(
+    "scan finds a Free-Pi token on disk",
+    scan.status === 200 && item?.status === "available" && String(item?.path).includes(".free-pi"),
+    item
+  );
+  const scanRaw = JSON.stringify(scan.data);
+  check(
+    "free-pi scan never returns the token",
+    !scanRaw.includes("fixture-frepi-token"),
+    "token text leaked into /api/import/scan"
+  );
+
+  const imported = await json("/api/import/free-pi", { method: "POST", cookie });
+  const importedId = imported.data?.item?.id ?? "";
+  check(
+    "import stores an apikey free-pi connection",
+    imported.status === 201 &&
+      imported.data?.item?.provider === "free-pi" &&
+      imported.data?.item?.authType === "apikey" &&
+      imported.data?.alreadyImported === false,
+    imported.data
+  );
+
+  const again = await json("/api/import/free-pi", { method: "POST", cookie });
+  check(
+    "second free-pi import is a no-op",
+    again.status === 200 && again.data?.alreadyImported === true && again.data?.item?.id === importedId,
+    again.data
+  );
+
+  const rescan = await json("/api/import/scan", { cookie });
+  const rescanItem = (rescan.data?.items ?? []).find((i: any) => i.id === "free-pi");
+  check("scan reports the free-pi token as imported", rescanItem?.status === "imported", rescanItem);
+
+  const raw = db.query("SELECT data FROM provider_connections WHERE id = ?").get(importedId) as any;
+  check(
+    "free-pi token is encrypted at rest",
+    !!raw && !raw.data.includes("fixture-frepi-token") && !!JSON.parse(raw.data).apiKeyEnc,
+    raw?.data?.slice(0, 120)
+  );
+
+  const tested = await json(`/api/connections/${importedId}/test`, { method: "POST", cookie });
+  check(
+    "free-pi catalog probe lists models",
+    tested.status === 200 && Array.isArray(tested.data?.models) && tested.data.models.includes("mock-frepi-1"),
+    tested.data
+  );
+
+  const models = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${plaintextKey}` } });
+  const modelIds = ((await models.json())?.data ?? []).map((m: any) => m.id);
+  check(
+    "models list exposes free-pi models",
+    modelIds.includes("free-pi/mock-frepi-1") && modelIds.includes("mock-frepi-1"),
+    modelIds.filter((id: string) => id.includes("frepi"))
+  );
+
+  const chat = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "free-pi/mock-frepi-1", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "free-pi chat is routed with the raw model id",
+    chat.status === 200 &&
+      chat.data?.choices?.[0]?.message?.content === "pong-frepi" &&
+      chat.data?.model === "free-pi/mock-frepi-1",
+    chat.data
+  );
+  const frepiStats = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
+  check(
+    "free-pi upstream received the unprefixed model",
+    frepiStats?.pathModels?.["/v1/chat/completions"] === "mock-frepi-1",
+    frepiStats?.pathModels
+  );
+
+  const frepiStream = await fetch(`${BASE}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "free-pi/mock-frepi-1", messages: [{ role: "user", content: "ping" }], stream: true }),
+  });
+  const frepiStreamText = await frepiStream.text();
+  check(
+    "free-pi SSE streams through",
+    frepiStream.status === 200 && frepiStreamText.includes("pong-frepi") && frepiStreamText.includes("[DONE]"),
+    frepiStreamText.slice(0, 200)
+  );
+
+  const available = await json("/api/connections/available-models", { cookie });
+  const frepiAvail = (available.data?.items ?? []).find((i: any) => i.provider === "free-pi");
+  check("available models include free-pi models", !!frepiAvail && frepiAvail.models.includes("mock-frepi-1"), frepiAvail);
+
+  const preview = await json("/api/routing/preview?model=free-pi%2Fmock-frepi-1", { cookie });
+  check(
+    "free-pi route preview shows an eligible candidate",
+    preview.status === 200 &&
+      (preview.data?.candidates ?? []).some((c: any) => c.provider === "free-pi" && c.reason === "eligible"),
+    preview.data
+  );
+
+  const removed = await json(`/api/connections/${importedId}`, { method: "DELETE", cookie });
+  check("free-pi connection can be removed", removed.status === 200, removed.status);
+}
+
 // ---------------------------------------------------------------- M1: backup + import round trip
 {
   const backup = await fetch(`${BASE}/api/settings/db/backup`, {
@@ -1717,7 +1975,7 @@ if (offComboId) await json(`/api/combos/${offComboId}`, { method: "DELETE", cook
 await json(`/api/connections/${conn.data.item.id}`, { method: "DELETE", cookie });
 const leftoverConns = await json("/api/connections", { cookie });
 for (const leftover of leftoverConns.data?.items ?? []) {
-  if (["claude", "codex", "kiro", "antigravity"].includes(leftover.provider)) {
+  if (["claude", "codex", "kiro", "antigravity", "free-pi"].includes(leftover.provider)) {
     await json(`/api/connections/${leftover.id}`, { method: "DELETE", cookie });
   }
 }
