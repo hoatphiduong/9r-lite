@@ -25,6 +25,7 @@ COPY --from=build /app/bun.lock ./
 RUN bun install --production --frozen-lockfile
 
 COPY src/server ./src/server
+COPY src/version.ts ./src/version.ts
 COPY --from=build /app/dist ./dist
 COPY docker-entrypoint.sh /usr/local/bin/9r-entrypoint.sh
 RUN chmod +x /usr/local/bin/9r-entrypoint.sh
