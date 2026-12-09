@@ -34,6 +34,7 @@ type AvailableModelGroup = {
   models: string[];
   connectionId: string;
   connectionName: string;
+  prefix: string | null;
 };
 
 export default function Combos() {
@@ -134,24 +135,34 @@ export default function Combos() {
     setPickerError(null);
     try {
       const res = await api<{ items: AvailableModelGroup[] }>("/api/connections/available-models");
-      const groups = new Map<string, PickerGroup>();
+      const groups = new Map<string, PickerGroup & { connectionIds: string[] }>();
       for (const item of res.items) {
         const isCompatible = item.provider === "openai-compatible";
-        const key = isCompatible ? `connection:${item.connectionId}` : item.provider;
+        // Keys added together are named "name #1..#n"; fold them into one group
+        // per endpoint, mirroring the Providers page.
+        const baseName = (item.connectionName ?? "").replace(/ #\d+$/, "").trim();
+        const key = isCompatible ? `endpoint:${item.prefix ?? ""}|${baseName}` : item.provider;
         const group = groups.get(key) ?? {
           key,
           provider: item.provider,
-          providerLabel: isCompatible ? item.connectionName || "OpenAI-compatible" : item.providerLabel,
-          connectionId: isCompatible ? item.connectionId : null,
+          providerLabel: isCompatible ? baseName || "OpenAI-compatible" : item.providerLabel,
+          connectionId: null,
+          connectionIds: [],
           models: [],
         };
-        group.models = [...new Set([...group.models, ...item.models])];
+        group.models = [...group.models, ...item.models];
+        if (!group.connectionIds.includes(item.connectionId)) group.connectionIds.push(item.connectionId);
         groups.set(key, group);
       }
       setPickerGroups(
         [...groups.values()].map((group) => ({
-          ...group,
-          models: group.models.sort((a, b) => a.localeCompare(b)),
+          key: group.key,
+          provider: group.provider,
+          providerLabel: group.providerLabel,
+          // A lone key keeps its pin; a multi-key endpoint pools every key.
+          connectionId:
+            group.provider === "openai-compatible" && group.connectionIds.length === 1 ? group.connectionIds[0] : null,
+          models: [...new Set(group.models)].sort((a, b) => a.localeCompare(b)),
         }))
       );
     } catch (err) {
@@ -193,7 +204,9 @@ export default function Combos() {
         .split("\n")
         .map((model, index) => ({ model: model.trim(), connectionId: f.modelConnections[index] ?? null }))
         .filter((entry) => Boolean(entry.model));
-      const selected = rows.findIndex((entry) => entry.model === ref && entry.connectionId === connectionId);
+      let selected = rows.findIndex((entry) => entry.model === ref && entry.connectionId === connectionId);
+      // An unpinned pick toggles every row that already routes this ref.
+      if (selected < 0 && connectionId === null) selected = rows.findIndex((entry) => entry.model === ref);
       const next = selected >= 0 ? rows.filter((_, index) => index !== selected) : [...rows, { model: ref, connectionId }];
       return {
         ...f,
@@ -611,7 +624,9 @@ export default function Combos() {
                     {group.models.map((model) => {
                       // Compatible endpoint models already carry their prefix.
                       const ref = group.provider === "openai-compatible" ? model : `${group.provider}/${model}`;
-                      const active = selectedModels.has(`${ref}|${group.connectionId ?? ""}`);
+                      const active = group.connectionId
+                        ? selectedModels.has(`${ref}|${group.connectionId}`)
+                        : selectedModels.has(`${ref}|`) || selectedModelRows.some((entry) => entry.model === ref);
                       return (
                         <li key={model}>
                           <button

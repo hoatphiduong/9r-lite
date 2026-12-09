@@ -126,4 +126,52 @@ test.describe("S06 combo model picker", () => {
       }
     }
   });
+
+  test("folds multi-key connections into one endpoint group", async ({ page }) => {
+    const w = watchPage(page);
+    const stamp = Date.now();
+    const name = `Fold picker ${stamp}`;
+    // The auto-suffix names a multi-key add produces ("name #1..#n").
+    const created: { id: string; name: string }[] = [];
+    for (const suffix of ["#1", "#2"]) {
+      const res = await page.request.post("/api/connections", {
+        data: { name: `${name} ${suffix}`, baseUrl: MOCK_BASE, prefix: "ui", apiKey: TEST_KEY },
+      });
+      expect(res.status()).toBe(201);
+      created.push((await res.json()).item);
+    }
+    try {
+      for (const conn of created) {
+        const probe = await page.request.post(`/api/connections/${conn.id}/test`);
+        expect(probe.status()).toBe(200);
+      }
+      await page.goto("/dashboard/combos");
+      await page.getByRole("button", { name: "New combo", exact: true }).first().click();
+      const form = page.getByRole("dialog", { name: "New combo" });
+      await form.getByRole("button", { name: "Browse tested models" }).click();
+      const picker = page.getByRole("dialog", { name: "Tested models" });
+      // Both keys share the endpoint, so their models fold into one group.
+      await expect(picker.getByRole("heading", { name, exact: true })).toHaveCount(1);
+      const section = picker.locator("section").filter({ has: page.getByRole("heading", { name, exact: true }) });
+      const mockOne = section.getByRole("button", { name: "ui/mock-1", exact: true });
+      await expect(mockOne).toHaveCount(1);
+      await mockOne.click();
+      await expect(mockOne).toHaveAttribute("aria-pressed", "true");
+      await picker.getByRole("button", { name: "Done", exact: true }).click();
+
+      const comboName = `fold-picker-${stamp}`;
+      await form.getByLabel("Name", { exact: true }).fill(comboName);
+      await form.getByRole("button", { name: "Create combo", exact: true }).click();
+
+      const comboList = await page.request.get("/api/combos");
+      const saved = ((await comboList.json()).items ?? []).find((item: { name: string }) => item.name === comboName);
+      expect(saved.models).toEqual(["ui/mock-1"]);
+      // Unpinned, so the combo pools every key of the endpoint.
+      expect(saved.modelConnections).toEqual([null]);
+      await page.request.delete(`/api/combos/${saved.id}`);
+      await w.expectClean();
+    } finally {
+      for (const conn of created) await page.request.delete(`/api/connections/${conn.id}`);
+    }
+  });
 });

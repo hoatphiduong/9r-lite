@@ -294,22 +294,24 @@ connectionsRoutes.get("/available-models", (c) => {
       } catch {
         models = [];
       }
+      let prefix: string | null = null;
       // Compatible endpoint models are only offered as prefix/model, never bare,
       // so two endpoints reporting the same upstream id stay distinguishable.
       if (row.provider === "openai-compatible") {
-        let prefix: unknown = null;
         try {
-          prefix = JSON.parse(row.conn_data ?? "{}").prefix;
+          const stored = JSON.parse(row.conn_data ?? "{}").prefix;
+          prefix = typeof stored === "string" && stored ? stored : null;
         } catch {
           prefix = null;
         }
-        models = typeof prefix === "string" && prefix ? models.map((m) => `${prefix}/${m}`) : [];
+        models = prefix ? models.map((m) => `${prefix}/${m}`) : [];
       }
       return {
         connectionId: row.id,
         connectionName: row.name ?? row.email ?? row.id,
         provider: row.provider,
         providerLabel: getProvider(row.provider)?.label ?? row.provider,
+        prefix,
         models,
       };
     })
