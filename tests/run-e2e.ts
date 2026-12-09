@@ -81,6 +81,8 @@ try {
         APP_SECRET: "e2e-app-secret",
         AUTH_COOKIE_SECURE: "false",
         UPSTREAM_TIMEOUT_MS: "1000",
+        // Keep the destructive in-place update path out of tests.
+        SELF_UPDATE_DISABLED: "1",
         // Point the OAuth-only providers at the local mock.
         PROVIDER_CODEX_BASE_URL: `${MOCK_BASE}/codex`,
         PROVIDER_KIRO_BASE_URL: `${MOCK_BASE}/kiro`,

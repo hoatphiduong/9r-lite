@@ -66,6 +66,9 @@ export default function Settings() {
   const [updateCheck, setUpdateCheck] = useState<UpdateCheck | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [applyError, setApplyError] = useState<string | null>(null);
 
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
@@ -174,6 +177,35 @@ export default function Settings() {
     }
   };
 
+  const applyUpdate = async () => {
+    setApplying(true);
+    setApplyError(null);
+    try {
+      await api("/api/settings/updates/apply", { method: "POST" });
+      setRestarting(true);
+      // The gateway answers before it exits; wait out the handover, then poll.
+      await new Promise((r) => setTimeout(r, 3_000));
+      for (let i = 0; i < 60; i++) {
+        try {
+          const res = await fetch("/api/health", { cache: "no-store" });
+          if (res.ok) {
+            window.location.reload();
+            return;
+          }
+        } catch {
+          /* still restarting */
+        }
+        await new Promise((r) => setTimeout(r, 1_500));
+      }
+      setRestarting(false);
+      setApplyError("The gateway did not come back after 90 seconds. Check update.log in the data directory.");
+    } catch (err) {
+      setApplyError(err instanceof ApiError ? err.message : "Could not start the update.");
+    } finally {
+      setApplying(false);
+    }
+  };
+
   const downloadBackup = async () => {
     if (!dbPassword) {
       toast.push("Enter the dashboard password first.", "error");
@@ -252,7 +284,7 @@ export default function Settings() {
         <Section
           icon={<RefreshCw className="size-4" />}
           title="Software updates"
-          description="Check the upstream master branch. Apply updates manually on the Docker host."
+          description="Check the upstream master branch. Git checkouts update in place; Docker builds update from the host."
         >
           <div className="space-y-3">
             <Button variant="secondary" size="sm" loading={checkingUpdates} onClick={() => void checkUpdates()}>
@@ -284,10 +316,26 @@ export default function Settings() {
                 </a>
                 {updateCheck.status === "update_available" && (
                   <div className="space-y-2 border-t border-border pt-3">
-                    <p className="text-sm">Back up your data and review local changes before updating from the project directory:</p>
-                    <pre className="overflow-x-auto rounded-md bg-surface px-3 py-2 text-xs"><code>git status --short{"\n"}git pull --ff-only{"\n"}GIT_COMMIT=$(git rev-parse HEAD) docker compose up -d --build</code></pre>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <Button size="sm" loading={applying} disabled={restarting} onClick={() => void applyUpdate()}>
+                        Update now
+                      </Button>
+                      <span className="text-xs text-text-muted">
+                        Pulls, rebuilds and restarts this gateway. Works for git checkouts; Docker images refuse and
+                        update from the host instead.
+                      </span>
+                    </div>
+                    {restarting && (
+                      <Alert tone="info">
+                        Installing the new build and restarting. This page reloads automatically when it is back.
+                      </Alert>
+                    )}
+                    {applyError && <Alert tone="danger">{applyError}</Alert>}
+                    <p className="pt-1 text-sm">On a Docker host, run this from the project directory instead:</p>
+                    <pre className="overflow-x-auto rounded-md bg-surface px-3 py-2 text-xs"><code>scripts/update-docker.sh</code></pre>
                     <p className="text-xs text-text-muted">
-                      Commit or stash any local changes before pulling. The build tags the new image with the checked-out commit; the application does not run commands or replace its container.
+                      The script runs git pull --ff-only, then GIT_COMMIT=$(git rev-parse HEAD) docker compose up -d
+                      --build. Commit or stash any local changes before pulling.
                     </p>
                   </div>
                 )}

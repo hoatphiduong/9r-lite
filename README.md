@@ -32,6 +32,11 @@ GIT_COMMIT=$(git rev-parse HEAD) docker compose up -d --build
 
 The dashboard is served at http://localhost:20128. `JWT_SECRET`, `APP_SECRET` and the first-run password are generated on first start and stored in the `9r-data` volume so they survive restarts; read the password with `docker compose exec app cat /app/data/secrets.env` and change it in Settings after the first login. To override any setting, copy `.env.example` to `.env` and edit it before starting.
 
+## Updating
+
+- **Source checkouts:** Settings → Software updates can pull, rebuild and restart in place when the checkout is clean. It runs `git pull --ff-only`, installs dependencies and rebuilds the dashboard, then restarts the gateway. `SELF_UPDATE_DISABLED=1` turns this off.
+- **Docker:** the container has no git checkout, so it refuses to self-update. Run `scripts/update-docker.sh` on the host instead; it pulls and rebuilds the image with the new commit tag.
+
 Compose publishes the port on 127.0.0.1 only, matching the loopback guidance below; change the `ports` mapping in `docker-compose.yml` if you want LAN access. Data (SQLite database and settings) lives in the `9r-data` Docker volume: `docker compose down` keeps it, `docker compose down -v` deletes it.
 
 The CLI Tools and import features read and write the container's home directory, not the host's. To use them, mount the relevant host config directories into `/home/bun` (for example `-v ~/.codex:/home/bun/.codex`). For Free-Pi, uncomment the read-only `~/.free-pi` mount in `docker-compose.yml` or set `FREEPI_CREDENTIALS_PATH`.

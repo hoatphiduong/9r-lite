@@ -14,11 +14,12 @@ import { tokenSaverRoutes } from "./tokenSaverApi";
 import { cliToolsRoutes } from "./cliTools";
 import { importRoutes } from "./imports";
 import { gatewayRoutes, playgroundRoutes } from "./gateway";
+import { VERSION } from "../version";
 
 export const app = new Hono();
 
 app.get("/api/health", (c) =>
-  c.json({ ok: true, name: "9r-lite", version: "0.2.0-m1", commit: process.env.GIT_COMMIT || null, ts: Date.now() })
+  c.json({ ok: true, name: "9r-lite", version: VERSION, commit: process.env.GIT_COMMIT || null, ts: Date.now() })
 );
 
 app.route("/api/auth", authRoutes);

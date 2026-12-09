@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useTheme } from "../lib/theme";
+import { VERSION } from "../../version";
 import { FOCUS, IconButton, StatusBadge, cx } from "./ui";
 
 const NAV = [
@@ -53,7 +54,7 @@ function Brand() {
       </span>
       <div>
         <p className="text-sm font-semibold leading-tight text-text">9r-lite</p>
-        <p className="text-xs text-text-muted">v0.2.0-m1 · local</p>
+        <p className="text-xs text-text-muted">v{VERSION} · local</p>
       </div>
     </div>
   );

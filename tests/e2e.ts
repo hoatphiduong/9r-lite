@@ -58,6 +58,14 @@ const updateCheck = await json("/api/settings/updates", { cookie });
 check("authenticated update check returns a defined status", ["update_available", "up_to_date", "unknown_local_build", "local_ahead", "diverged", "check_failed"].includes(updateCheck.data?.status), updateCheck.data);
 const unauthenticatedUpdateCheck = await json("/api/settings/updates");
 check("update check requires an authenticated session", unauthenticatedUpdateCheck.status === 401, unauthenticatedUpdateCheck.status);
+const unauthenticatedApply = await json("/api/settings/updates/apply", { method: "POST" });
+check("update apply requires an authenticated session", unauthenticatedApply.status === 401, unauthenticatedApply.status);
+const disabledApply = await json("/api/settings/updates/apply", { method: "POST", cookie });
+check(
+  "self-update is disabled in the test harness",
+  disabledApply.status === 409 && disabledApply.data?.error === "disabled",
+  disabledApply.data
+);
 
 // ---------------------------------------------------------------- M3: default keys
 let defaultKey = "";

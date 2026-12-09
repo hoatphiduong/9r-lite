@@ -12,11 +12,10 @@ import {
 } from "./auth";
 import { INITIAL_PASSWORD, TAILSCALE_URL } from "./config";
 import { checkForUpdates, type UpdateCheck } from "./updateCheck";
+import { applySelfUpdate, localHead } from "./selfUpdate";
+import { VERSION } from "../version";
 
-const VERSION = "0.2.0-m1";
-const GIT_COMMIT = /^[a-f0-9]{40}$/i.test(process.env.GIT_COMMIT?.trim() ?? "")
-  ? process.env.GIT_COMMIT!.trim().toLowerCase()
-  : null;
+const GIT_COMMIT = localHead();
 const UPDATE_CACHE_MS = 5 * 60_000;
 let updateCache: { expiresAt: number; value: UpdateCheck } | null = null;
 let updateFailureUntil = 0;
@@ -109,6 +108,12 @@ settingsRoutes.get("/updates", async (c) => {
   } finally {
     updateRequest = null;
   }
+});
+
+settingsRoutes.post("/updates/apply", async (c) => {
+  const result = await applySelfUpdate();
+  if (!result.ok) return c.json({ error: result.code, message: result.message }, 409);
+  return c.json({ ok: true, restarting: true, commit: result.commit }, 202);
 });
 
 settingsRoutes.patch("/", async (c) => {
