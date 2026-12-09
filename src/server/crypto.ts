@@ -16,9 +16,15 @@ export function decryptSecret(enc: string): string {
   const iv = buf.subarray(0, 12);
   const tag = buf.subarray(12, 28);
   const ct = buf.subarray(28);
-  const decipher = createDecipheriv("aes-256-gcm", key, iv);
-  decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
+  } catch {
+    throw new Error(
+      "The stored secret can't be decrypted on this install — APP_SECRET changed since it was saved. Re-enter the key."
+    );
+  }
 }
 
 export function hmacHex(value: string): string {

@@ -171,7 +171,12 @@ async function probe(row: ConnRow): Promise<ProbeResult> {
   };
 
   if (row.provider === "openai-compatible") {
-    const key = data.apiKeyEnc ? decryptSecret(data.apiKeyEnc) : "";
+    let key = "";
+    try {
+      key = data.apiKeyEnc ? decryptSecret(data.apiKeyEnc) : "";
+    } catch (e) {
+      return { ok: false, status: 0, message: e instanceof Error ? e.message : "Could not read credentials." };
+    }
     if (!validHttpUrl(baseUrl)) return { ok: false, status: 0, message: "Connection has no base URL." };
     try {
       const { res, json, text } = await fetchJson(`${baseUrl}/models`, { authorization: `Bearer ${key}` });
@@ -310,6 +315,43 @@ connectionsRoutes.get("/available-models", (c) => {
     })
     .filter((item) => item.models.length > 0);
   return c.json({ items });
+});
+
+// Provider keys stay encrypted at rest, so exporting hands back the plaintext of
+// exactly the ids the owner ticked. Sign-in connections have no API key to give.
+connectionsRoutes.post("/export", async (c) => {
+  let body: { ids?: unknown };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_body" }, 400);
+  }
+  const ids = Array.isArray(body.ids)
+    ? [...new Set(body.ids.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean))]
+    : [];
+  if (!ids.length) {
+    return c.json({ error: "no_connections_selected", message: "Select at least one connection to export." }, 400);
+  }
+  if (ids.length > 200) {
+    return c.json({ error: "too_many_connections", message: "Export at most 200 connections at once." }, 400);
+  }
+  const rows = db
+    .query(`SELECT ${COLUMNS} FROM provider_connections WHERE id IN (${ids.map(() => "?").join(", ")})`)
+    .all(...ids) as ConnRow[];
+  return c.json({
+    items: rows.map((row) => {
+      const data = readData(row);
+      let key = "";
+      if (row.auth_type === "apikey" && typeof data.apiKeyEnc === "string") {
+        try {
+          key = decryptSecret(data.apiKeyEnc);
+        } catch {
+          key = "";
+        }
+      }
+      return { id: row.id, name: row.name, provider: row.provider, key };
+    }),
+  });
 });
 
 connectionsRoutes.post("/", async (c) => {

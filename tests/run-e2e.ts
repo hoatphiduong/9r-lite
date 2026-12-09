@@ -51,6 +51,7 @@ let exitCode = 1;
 try {
   for (const unitFile of [
     "tests/unit-translate.ts",
+    "tests/unit-key-export.ts",
     "tests/compression.test.ts",
     "tests/update-check.test.ts",
     "tests/migrate-prefixes.test.ts",

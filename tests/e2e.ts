@@ -148,6 +148,93 @@ const key = await json("/api/keys", {
 check("key created", key.status === 201 && String(key.data?.key).startsWith("sk-9r-"), key.status);
 const plaintextKey = key.data?.key as string;
 
+// The dashboard exports only the rows the owner ticked, with their plaintext.
+const otherKey = await json("/api/keys", { method: "POST", cookie, body: JSON.stringify({ name: "E2E export other" }) });
+const exported = await json("/api/keys/export", {
+  method: "POST",
+  cookie,
+  body: JSON.stringify({ ids: [key.data?.item?.id, otherKey.data?.item?.id] }),
+});
+const exportedById = new Map<string, any>((exported.data?.items ?? []).map((item: any) => [item.id, item]));
+check(
+  "export returns only the selected keys as plaintext",
+  exported.status === 200 &&
+    exported.data.items.length === 2 &&
+    exportedById.get(key.data?.item?.id)?.key === plaintextKey &&
+    exportedById.get(otherKey.data?.item?.id)?.key === otherKey.data?.key,
+  exported.data
+);
+const unselectedExport = await json("/api/keys/export", {
+  method: "POST",
+  cookie,
+  body: JSON.stringify({ ids: [otherKey.data?.item?.id] }),
+});
+check(
+  "export leaves unselected keys out",
+  unselectedExport.status === 200 &&
+    unselectedExport.data.items.length === 1 &&
+    unselectedExport.data.items[0].id === otherKey.data?.item?.id,
+  unselectedExport.data
+);
+const emptyExport = await json("/api/keys/export", { method: "POST", cookie, body: JSON.stringify({ ids: [] }) });
+check("export requires at least one selected key", emptyExport.status === 400, emptyExport.status);
+const noSessionExport = await fetch(`${BASE}/api/keys/export`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ ids: [key.data?.item?.id] }),
+});
+check("export requires a session", noSessionExport.status === 401, noSessionExport.status);
+await json(`/api/keys/${otherKey.data?.item?.id}`, { method: "DELETE", cookie });
+
+// Provider connections export hands back the plaintext of exactly the ticked rows.
+const connId = conn.data?.item?.id as string;
+const connExport = await json("/api/connections/export", {
+  method: "POST",
+  cookie,
+  body: JSON.stringify({ ids: [connId] }),
+});
+check(
+  "connection export returns the selected key",
+  connExport.status === 200 && connExport.data.items.length === 1 && connExport.data.items[0].id === connId && connExport.data.items[0].key === "test-key",
+  connExport.data
+);
+const connExportEmpty = await json("/api/connections/export", { method: "POST", cookie, body: JSON.stringify({ ids: [] }) });
+check("connection export requires a selection", connExportEmpty.status === 400, connExportEmpty.status);
+const noSessionConnExport = await fetch(`${BASE}/api/connections/export`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ ids: [connId] }),
+});
+check("connection export requires a session", noSessionConnExport.status === 401, noSessionConnExport.status);
+{
+  // A row saved under a different APP_SECRET must not fail the whole export or
+  // crash the probe; it comes back with an empty key and a test failure instead.
+  const rw = new Database(join(DATA_DIR, "9r-lite.sqlite"));
+  const original = rw.query("SELECT data FROM provider_connections WHERE id = ?").get(connId) as { data: string };
+  const tampered = { ...JSON.parse(original.data), apiKeyEnc: Buffer.from("saved-under-another-secret").toString("base64") };
+  rw.run("UPDATE provider_connections SET data = ? WHERE id = ?", [JSON.stringify(tampered), connId]);
+  rw.close();
+
+  const broken = await json("/api/connections/export", { method: "POST", cookie, body: JSON.stringify({ ids: [connId] }) });
+  check(
+    "connection export blanks keys that cannot be decrypted",
+    broken.status === 200 && broken.data.items.length === 1 && broken.data.items[0].key === "",
+    broken.data
+  );
+  const brokenTest = await json(`/api/connections/${connId}/test`, { method: "POST", cookie });
+  check(
+    "testing an undecryptable connection reports instead of crashing",
+    brokenTest.status === 502 && brokenTest.data?.ok === false && String(brokenTest.data?.message).includes("decrypted"),
+    brokenTest.data
+  );
+
+  const rw2 = new Database(join(DATA_DIR, "9r-lite.sqlite"));
+  rw2.run("UPDATE provider_connections SET data = ? WHERE id = ?", [original.data, connId]);
+  rw2.close();
+  const restoredTest = await json(`/api/connections/${connId}/test`, { method: "POST", cookie });
+  check("restored connection tests clean again", restoredTest.status === 200 && restoredTest.data?.ok === true, restoredTest.data);
+}
+
 const noAuth = await fetch(`${BASE}/v1/chat/completions`, {
   method: "POST",
   headers: { "content-type": "application/json" },

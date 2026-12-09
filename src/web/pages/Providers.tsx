@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useAutoRefresh } from "../lib/useAutoRefresh";
-import { Boxes, ChevronDown, Cloud, Download, ExternalLink, KeyRound, Loader2, Pencil, Plus, Power, RefreshCw, Search, Server, Trash2, Zap } from "lucide-react";
+import { writeClipboard } from "../lib/clipboard";
+import { connectionKeysToCsv, connectionKeysToText, type ExportedConnectionKey } from "../lib/keyExport";
+import { Boxes, ChevronDown, Cloud, Copy, Download, ExternalLink, KeyRound, Loader2, Pencil, Plus, Power, RefreshCw, Search, Server, Trash2, Zap } from "lucide-react";
 import {
   api,
   ApiError,
@@ -17,6 +19,7 @@ import {
   Button,
   Card,
   ConfirmModal,
+  CopyField,
   cx,
   EmptyState,
   Field,
@@ -60,6 +63,9 @@ export default function Providers() {
   const [testingAll, setTestingAll] = useState(false);
   const [modelsFor, setModelsFor] = useState<ConnectionItem | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [copyBusy, setCopyBusy] = useState(false);
+  const [exported, setExported] = useState<ExportedConnectionKey[] | null>(null);
 
   const [form, setForm] = useState<KeyForm>(KEY_FORM_EMPTY);
   const [editingConnection, setEditingConnection] = useState<ConnectionItem | null>(null);
@@ -140,6 +146,78 @@ export default function Providers() {
 
   const toggleGroup = (key: string) =>
     setExpandedGroups((map) => ({ ...map, [key]: !map[key] }));
+
+  const keyConnections = connections.filter((conn) => conn.authType === "apikey");
+  const selectedIds = keyConnections.filter((conn) => selected.has(conn.id)).map((conn) => conn.id);
+  const allSelected = keyConnections.length > 0 && selectedIds.length === keyConnections.length;
+
+  const toggleSelected = (id: string, next: boolean) => {
+    setSelected((prev) => {
+      const updated = new Set(prev);
+      if (next) updated.add(id);
+      else updated.delete(id);
+      return updated;
+    });
+  };
+
+  const loadSelected = async (): Promise<{ usable: ExportedConnectionKey[]; failed: ExportedConnectionKey[] } | null> => {
+    if (!selectedIds.length || copyBusy) return null;
+    setCopyBusy(true);
+    try {
+      const res = await api<{ items: ExportedConnectionKey[] }>("/api/connections/export", {
+        method: "POST",
+        json: { ids: selectedIds },
+      });
+      return { usable: res.items.filter((item) => item.key), failed: res.items.filter((item) => !item.key) };
+    } catch (err) {
+      toast.push(err instanceof ApiError ? err.message : "Could not read the selected keys.", "error");
+      return null;
+    } finally {
+      setCopyBusy(false);
+    }
+  };
+
+  const warnUndecryptable = (failed: ExportedConnectionKey[]) => {
+    const names = failed.slice(0, 3).map((item) => item.name || item.provider).join(", ");
+    const subject =
+      failed.length === 1
+        ? `${names} can't be decrypted on this install`
+        : `${failed.length} selected keys can't be decrypted on this install (${names}${failed.length > 3 ? ", …" : ""})`;
+    toast.push(`${subject} — APP_SECRET changed since they were saved. Re-enter the API key with Edit to use it again.`, "error");
+  };
+
+  const copySelected = async () => {
+    const result = await loadSelected();
+    if (!result?.usable.length) {
+      if (result) warnUndecryptable(result.failed);
+      return;
+    }
+    await writeClipboard(result.usable.map((item) => item.key).join("\n"));
+    toast.push(`Copied ${result.usable.length} key${result.usable.length === 1 ? "" : "s"}.`);
+    if (result.failed.length) warnUndecryptable(result.failed);
+  };
+
+  const exportSelected = async () => {
+    const result = await loadSelected();
+    if (!result?.usable.length) {
+      if (result) warnUndecryptable(result.failed);
+      return;
+    }
+    setExported(result.usable);
+    if (result.failed.length) warnUndecryptable(result.failed);
+  };
+
+  const downloadExport = (format: "txt" | "csv") => {
+    if (!exported?.length) return;
+    const text = format === "csv" ? connectionKeysToCsv(exported) : connectionKeysToText(exported);
+    const blob = new Blob([text], { type: format === "csv" ? "text/csv;charset=utf-8" : "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `9r-lite-provider-keys-${new Date().toISOString().slice(0, 10)}.${format}`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
 
   const closeKeyForm = () => {
     setKeyOpen(false);
@@ -463,6 +541,24 @@ export default function Providers() {
             >
               <Zap className="size-3.5" /> Test all
             </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void copySelected()}
+              loading={copyBusy}
+              disabled={selectedIds.length === 0}
+            >
+              <Copy className="size-3.5" /> Copy selected ({selectedIds.length})
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void exportSelected()}
+              loading={copyBusy}
+              disabled={selectedIds.length === 0}
+            >
+              <Download className="size-3.5" /> Export selected ({selectedIds.length})
+            </Button>
           </div>
         </div>
 
@@ -489,6 +585,19 @@ export default function Providers() {
             </p>
           ) : (
             <div className="space-y-2">
+              {keyConnections.length > 0 && (
+                <label className="mb-2 flex w-fit items-center gap-2 text-xs text-text-muted">
+                  <input
+                    type="checkbox"
+                    className="size-4 accent-accent"
+                    checked={allSelected}
+                    onChange={(e) =>
+                      setSelected(e.target.checked ? new Set(keyConnections.map((conn) => conn.id)) : new Set())
+                    }
+                  />
+                  Select all
+                </label>
+              )}
               {groups.map((group) => {
                 const isExpanded = !!expandedGroups[group.key];
                 return (
@@ -517,25 +626,36 @@ export default function Providers() {
                       <ul className="divide-y divide-border border-t border-border">
                         {group.items.map((conn) => (
                           <li key={conn.id} className="flex flex-wrap items-center justify-between gap-3 py-3 pl-6">
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <p className="text-sm font-semibold">{conn.name}</p>
-                                {conn.prefix && <Badge tone="info">{conn.prefix}/…</Badge>}
-                                {conn.authType === "oauth" && <Badge tone="neutral">Sign-in</Badge>}
+                            <div className="flex min-w-0 items-center gap-3">
+                              {conn.authType === "apikey" && (
+                                <input
+                                  type="checkbox"
+                                  className="size-4 shrink-0 accent-accent"
+                                  aria-label={`Select ${conn.name ?? conn.providerLabel}`}
+                                  checked={selected.has(conn.id)}
+                                  onChange={(e) => toggleSelected(conn.id, e.target.checked)}
+                                />
+                              )}
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <p className="text-sm font-semibold">{conn.name}</p>
+                                  {conn.prefix && <Badge tone="info">{conn.prefix}/…</Badge>}
+                                  {conn.authType === "oauth" && <Badge tone="neutral">Sign-in</Badge>}
+                                </div>
+                                <code className="mt-0.5 block max-w-full truncate font-mono text-xs text-text-muted">
+                                  {conn.baseUrl || "—"}
+                                </code>
+                                <p className="mt-1 text-xs text-text-faint">
+                                  {conn.account ? `${conn.account} · ` : ""}Added {formatDate(conn.createdAt)} · priority {conn.priority}
+                                  {typeof conn.syncedModels === "number"
+                                    ? ` · ${conn.syncedModels} model${conn.syncedModels === 1 ? "" : "s"} synced`
+                                    : ""}
+                                  {conn.rateLimitedUntil && conn.rateLimitedUntil > Date.now()
+                                    ? ` · cooling until ${new Date(conn.rateLimitedUntil).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`
+                                    : ""}
+                                </p>
+                                {conn.lastError && <p className="mt-1 max-w-xl truncate text-xs text-danger">{conn.lastError}</p>}
                               </div>
-                              <code className="mt-0.5 block max-w-full truncate font-mono text-xs text-text-muted">
-                                {conn.baseUrl || "—"}
-                              </code>
-                              <p className="mt-1 text-xs text-text-faint">
-                                {conn.account ? `${conn.account} · ` : ""}Added {formatDate(conn.createdAt)} · priority {conn.priority}
-                                {typeof conn.syncedModels === "number"
-                                  ? ` · ${conn.syncedModels} model${conn.syncedModels === 1 ? "" : "s"} synced`
-                                  : ""}
-                                {conn.rateLimitedUntil && conn.rateLimitedUntil > Date.now()
-                                  ? ` · cooling until ${new Date(conn.rateLimitedUntil).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`
-                                  : ""}
-                              </p>
-                              {conn.lastError && <p className="mt-1 max-w-xl truncate text-xs text-danger">{conn.lastError}</p>}
                             </div>
                             <div className="flex items-center gap-2">
                               {statusBadge(conn)}
@@ -974,6 +1094,42 @@ export default function Providers() {
             its token in ~/.free-pi/agent/credentials.json; importing copies it into the encrypted connection store, and
             it is only ever sent back to Free-Pi.
           </p>
+        </div>
+      </Modal>
+
+      <Modal
+        open={!!exported}
+        onClose={() => setExported(null)}
+        title={`Exported ${exported?.length ?? 0} provider key${(exported?.length ?? 0) === 1 ? "" : "s"}`}
+        footer={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => setExported(null)}>
+              Close
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => downloadExport("csv")}>
+              <Download className="size-3.5" /> Download .csv
+            </Button>
+            <Button size="sm" onClick={() => downloadExport("txt")}>
+              <Download className="size-3.5" /> Download .txt
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <Alert tone="warning">
+            Anyone with these keys can spend the provider's quota. Store the file somewhere safe and rotate keys you no
+            longer use.
+          </Alert>
+          <ul className="divide-y divide-border rounded-lg border border-border">
+            {(exported ?? []).map((item) => (
+              <li key={item.id} className="space-y-1 px-3 py-2">
+                <p className="text-xs font-semibold text-text-muted">
+                  {item.name || item.provider} · {item.provider}
+                </p>
+                <CopyField value={item.key} label={`Copy ${item.name || item.provider} key`} />
+              </li>
+            ))}
+          </ul>
         </div>
       </Modal>
 

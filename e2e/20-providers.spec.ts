@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { MOCK_BASE, TEST_KEY, watchPage } from "./helpers";
+import { BASE_URL, MOCK_BASE, TEST_KEY, watchPage } from "./helpers";
 
 test.describe("S05 providers and F06 add connection", () => {
   test("S05-H1 empty state", async ({ page }) => {
@@ -264,5 +264,32 @@ test.describe("S05 providers and F06 add connection", () => {
         await page.request.delete(`/api/connections/${conn.id}`);
       }
     }
+  });
+
+  test("S05-H8 copy selected provider keys to the clipboard", async ({ page, context }) => {
+    const w = watchPage(page);
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: BASE_URL });
+    const stamp = Date.now();
+    const keys = [`sk-export-one-${stamp}`, `sk-export-two-${stamp}`];
+    const res = await page.request.post("/api/connections", {
+      data: { name: "Export keys", baseUrl: MOCK_BASE, prefix: "ui", apiKeys: keys },
+    });
+    expect(res.status()).toBe(201);
+    const items = (await res.json()).items as { id: string }[];
+    try {
+      await page.goto("/dashboard/providers");
+      await page.getByRole("button", { name: "Export keys #1 1", exact: true }).click();
+      await page.getByRole("button", { name: "Export keys #2 1", exact: true }).click();
+      await page.getByRole("checkbox", { name: "Select Export keys #1", exact: true }).check();
+      await page.getByRole("checkbox", { name: "Select Export keys #2", exact: true }).check();
+      await page.getByRole("button", { name: "Copy selected (2)", exact: true }).click();
+      await expect(page.getByText("Copied 2 keys.", { exact: true })).toBeVisible();
+      const clip = (await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, "\n");
+      expect(clip.split("\n").sort()).toEqual([...keys].sort());
+      for (const key of keys) await expect(page.getByText(key, { exact: true })).toHaveCount(0);
+    } finally {
+      for (const item of items) await page.request.delete(`/api/connections/${item.id}`);
+    }
+    await w.expectClean();
   });
 });

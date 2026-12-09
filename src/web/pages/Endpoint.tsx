@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useAutoRefresh } from "../lib/useAutoRefresh";
-import { Copy, Info, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import { writeClipboard } from "../lib/clipboard";
+import { Copy, Download, Info, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { api, ApiError, DefaultKeyItem, ExportedKey, formatDate, KeyItem, Settings } from "../lib/api";
+import { keysToCsv, keysToText } from "../lib/keyExport";
 import {
   Alert,
   Badge,
@@ -23,27 +25,6 @@ import {
 } from "../components/ui";
 
 const maskKey = (last4: string | null) => `sk-9r-${"•".repeat(24)}${last4 ?? "????"}`;
-
-// The async clipboard API is missing on plain http origins, so fall back to a
-// throwaway textarea the copy command can still read.
-async function writeClipboard(text: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return;
-  } catch {
-    /* fall through to the legacy path */
-  }
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.readOnly = true;
-  area.style.position = "fixed";
-  area.style.opacity = "0";
-  document.body.appendChild(area);
-  area.select();
-  const copied = document.execCommand("copy");
-  document.body.removeChild(area);
-  if (!copied) throw new Error("The clipboard is not available in this browser.");
-}
 
 function parseAllow(text: string): string[] {
   return text
@@ -80,6 +61,7 @@ export default function Endpoint() {
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [copyBusy, setCopyBusy] = useState(false);
+  const [exported, setExported] = useState<ExportedKey[] | null>(null);
   // Ids that vanished from the list must not reach the export call.
   const selectedIds = keys.filter((k) => selected.has(k.id)).map((k) => k.id);
   const allSelected = keys.length > 0 && selectedIds.length === keys.length;
@@ -222,26 +204,51 @@ export default function Endpoint() {
     });
   };
 
-  const copySelected = async () => {
-    if (!selectedIds.length || copyBusy) return;
+  const loadSelected = async (): Promise<ExportedKey[] | null> => {
+    if (!selectedIds.length || copyBusy) return null;
     setCopyBusy(true);
     try {
       const res = await api<{ items: ExportedKey[] }>("/api/keys/export", {
         method: "POST",
         json: { ids: selectedIds },
       });
-      const keysText = res.items.map((item) => item.key).filter(Boolean);
-      if (!keysText.length) {
+      const usable = res.items.filter((item) => item.key);
+      if (!usable.length) {
         toast.push("Those keys could not be decrypted on this install.", "error");
-        return;
+        return null;
       }
-      await writeClipboard(keysText.join("\n"));
-      toast.push(`Copied ${keysText.length} key${keysText.length === 1 ? "" : "s"}.`);
+      return usable;
     } catch (err) {
-      toast.push(err instanceof ApiError ? err.message : "Could not copy the keys.", "error");
+      toast.push(err instanceof ApiError ? err.message : "Could not read the selected keys.", "error");
+      return null;
     } finally {
       setCopyBusy(false);
     }
+  };
+
+  const copySelected = async () => {
+    const items = await loadSelected();
+    if (!items) return;
+    await writeClipboard(items.map((item) => item.key).join("\n"));
+    toast.push(`Copied ${items.length} key${items.length === 1 ? "" : "s"}.`);
+  };
+
+  const exportSelected = async () => {
+    const items = await loadSelected();
+    if (!items) return;
+    setExported(items);
+  };
+
+  const downloadExport = (format: "txt" | "csv") => {
+    if (!exported?.length) return;
+    const text = format === "csv" ? keysToCsv(exported) : keysToText(exported);
+    const blob = new Blob([text], { type: format === "csv" ? "text/csv;charset=utf-8" : "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `9r-lite-keys-${new Date().toISOString().slice(0, 10)}.${format}`;
+    link.click();
+    URL.revokeObjectURL(url);
   };
 
   const baseUrl = currentBaseUrl;
@@ -345,6 +352,15 @@ export default function Endpoint() {
                 onClick={() => void copySelected()}
               >
                 <Copy className="size-3.5" /> Copy selected ({selectedIds.length})
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={selectedIds.length === 0}
+                loading={copyBusy}
+                onClick={() => void exportSelected()}
+              >
+                <Download className="size-3.5" /> Export selected ({selectedIds.length})
               </Button>
               <Button size="sm" onClick={() => setCreateOpen(true)}>
                 <Plus className="size-3.5" /> Create key
@@ -468,6 +484,40 @@ export default function Endpoint() {
           </div>
         </Card>
       </div>
+
+      <Modal
+        open={!!exported}
+        onClose={() => setExported(null)}
+        title={`Exported ${exported?.length ?? 0} key${(exported?.length ?? 0) === 1 ? "" : "s"}`}
+        footer={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => setExported(null)}>
+              Close
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => downloadExport("csv")}>
+              <Download className="size-3.5" /> Download .csv
+            </Button>
+            <Button size="sm" onClick={() => downloadExport("txt")}>
+              <Download className="size-3.5" /> Download .txt
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <Alert tone="warning">
+            Anyone with these keys can spend your provider quota. Store the file somewhere safe and revoke keys you no
+            longer use.
+          </Alert>
+          <ul className="divide-y divide-border rounded-lg border border-border">
+            {(exported ?? []).map((item) => (
+              <li key={item.id} className="space-y-1 px-3 py-2">
+                <p className="text-xs font-semibold text-text-muted">{item.name || "Unnamed key"}</p>
+                <CopyField value={item.key} label={`Copy ${item.name || "key"}`} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      </Modal>
 
       <Modal
         open={createOpen}
