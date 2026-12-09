@@ -248,6 +248,8 @@ test.describe("S05 providers and F06 add connection", () => {
     await edit.getByLabel("Name", { exact: true }).fill("Rotate key mock 2");
     await edit.getByRole("button", { name: "Save changes", exact: true }).click();
     await expect(edit).toBeHidden();
+    // The rename moves the connection to a fresh group named after it.
+    await page.getByRole("button", { name: "Rotate key mock 2 1", exact: true }).click();
     const renamed = page.locator("li", { has: page.getByText("Rotate key mock 2", { exact: true }) });
     await renamed.getByRole("button", { name: "Test", exact: true }).click();
     await expect(renamed.getByText("Connected", { exact: true })).toBeVisible();
@@ -278,8 +280,10 @@ test.describe("S05 providers and F06 add connection", () => {
     const items = (await res.json()).items as { id: string }[];
     try {
       await page.goto("/dashboard/providers");
-      await page.getByRole("button", { name: "Export keys #1 1", exact: true }).click();
-      await page.getByRole("button", { name: "Export keys #2 1", exact: true }).click();
+      // Both keys share endpoint and base name, so they fold into one group.
+      const group = page.getByRole("button", { name: "Export keys 2", exact: true });
+      await expect(group).toHaveAttribute("aria-expanded", "false");
+      await group.click();
       await page.getByRole("checkbox", { name: "Select Export keys #1", exact: true }).check();
       await page.getByRole("checkbox", { name: "Select Export keys #2", exact: true }).check();
       await page.getByRole("button", { name: "Copy selected (2)", exact: true }).click();

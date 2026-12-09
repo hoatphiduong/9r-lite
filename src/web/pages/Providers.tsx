@@ -132,8 +132,12 @@ export default function Providers() {
   {
     const byKey = new Map<string, (typeof groups)[number]>();
     for (const conn of filtered) {
-      const key = conn.provider === "openai-compatible" ? `connection:${conn.id}` : conn.provider;
-      const label = conn.provider === "openai-compatible" ? conn.name?.trim() || conn.providerLabel : conn.providerLabel;
+      // Keys added together are named "name #1..#n"; fold them into one group
+      // per endpoint so a multi-key paste stays a single collapsible row.
+      const baseName = (conn.name ?? "").replace(/ #\d+$/, "").trim();
+      const key =
+        conn.provider === "openai-compatible" ? `endpoint:${conn.baseUrl}|${conn.prefix ?? ""}|${baseName}` : conn.provider;
+      const label = conn.provider === "openai-compatible" ? baseName || conn.providerLabel : conn.providerLabel;
       let group = byKey.get(key);
       if (!group) {
         group = { key, label, items: [] };
