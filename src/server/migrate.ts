@@ -188,6 +188,25 @@ function backfillCompatiblePrefixes(db: Database) {
   }
 }
 
+// Free-Pi imports used to freeze the inference base URL into the connection.
+// That host rejects the CLI token, so the stored value is dropped and the
+// registry default (which follows the environment) applies again.
+function clearLegacyFreePiBaseUrl(db: Database) {
+  const rows = db
+    .query("SELECT id, data FROM provider_connections WHERE provider = 'free-pi'")
+    .all() as { id: string; data: string }[];
+  for (const row of rows) {
+    const data = parseJson(row.data);
+    if (typeof data.baseUrl !== "string" || !/^https?:\/\/inference\.freepi\.ai\b/i.test(data.baseUrl.trim())) continue;
+    delete data.baseUrl;
+    db.run("UPDATE provider_connections SET data = ?, updated_at = ? WHERE id = ?", [
+      JSON.stringify(data),
+      Date.now(),
+      row.id,
+    ]);
+  }
+}
+
 const MIGRATIONS: Migration[] = [
   {
     key: "001-m0",
@@ -418,6 +437,11 @@ const MIGRATIONS: Migration[] = [
     key: "010-compatible-endpoint-prefixes",
     sql: "",
     run: backfillCompatiblePrefixes,
+  },
+  {
+    key: "011-freepi-base-url",
+    sql: "",
+    run: clearLegacyFreePiBaseUrl,
   },
 ];
 

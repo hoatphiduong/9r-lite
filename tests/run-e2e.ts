@@ -115,9 +115,8 @@ try {
         "PROVIDER_FREE-PI_QUOTA_URL": `${MOCK_BASE}/free-pi/me`,
         PROVIDER_OPENROUTER_QUOTA_URL: `${MOCK_BASE}/openrouter/key`,
         IMPORT_ROOT: resolve("./tests/fixtures/cli-home"),
-        // Free-Pi's account/catalog API and OpenAI inference API use different hosts.
+        // Free-Pi serves account, catalog and chat from one origin.
         FREEPI_BASE_URL: MOCK_BASE,
-        FREEPI_INFERENCE_BASE_URL: `${MOCK_BASE}/inference/v1`,
       },
       stdout: "inherit",
       stderr: "inherit",

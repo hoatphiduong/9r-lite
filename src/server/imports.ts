@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { db } from "./db";
 import { requireSession } from "./auth";
 import { decryptSecret, encryptSecret } from "./crypto";
-import { FREEPI_INFERENCE_BASE_URL, FREEPI_ORIGIN } from "./providers/registry";
+import { FREEPI_ORIGIN } from "./providers/registry";
 
 type ParsedLogin = {
   accessToken: string;
@@ -220,6 +220,9 @@ async function refreshImportedToken(
           refreshEnc: parsed.refreshToken ? encryptSecret(parsed.refreshToken) : data.refreshEnc,
           expiresAt: parsed.expiresAt,
         };
+  // Free-Pi imports follow the registry default, so a base URL frozen by an
+  // older import must not pin the connection to a host that rejects the token.
+  if (def.id === "free-pi") delete (next as Record<string, any>).baseUrl;
   db.run("UPDATE provider_connections SET data = ?, last_error = NULL, updated_at = ? WHERE id = ?", [
     JSON.stringify(next),
     Date.now(),
@@ -306,7 +309,6 @@ export async function importCliLogin(id: string): Promise<ImportOutcome> {
           kind: "apikey",
           apiKeyEnc: encryptSecret(parsed.accessToken),
           importedFrom: def.id,
-          ...(def.id === "free-pi" ? { baseUrl: FREEPI_INFERENCE_BASE_URL } : {}),
         }
       : {
           kind: "oauth",

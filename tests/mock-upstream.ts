@@ -8,18 +8,18 @@ const mockStats: {
   lastChatBody: unknown;
   lastChatPath: string | null;
   pathModels: Record<string, string | null>;
-  freePiInferencePath: string | null;
-  freePiInferenceChatPath: string | null;
-  freePiInferenceModel: string | null;
+  freePiCatalogPath: string | null;
+  freePiChatPath: string | null;
+  freePiChatModel: string | null;
   quotaPaths: string[];
 } = {
   chatRequests: 0,
   lastChatBody: null,
   lastChatPath: null,
   pathModels: {},
-  freePiInferencePath: null,
-  freePiInferenceChatPath: null,
-  freePiInferenceModel: null,
+  freePiCatalogPath: null,
+  freePiChatPath: null,
+  freePiChatModel: null,
   quotaPaths: [],
 };
 
@@ -107,7 +107,6 @@ Bun.serve({
   port: PORT,
   async fetch(req) {
     const url = new URL(req.url);
-    if (url.pathname.startsWith("/inference/")) mockStats.freePiInferencePath = url.pathname;
     if (["/free-pi/me", "/openrouter/key", "/groq/limits"].includes(url.pathname)) {
       mockStats.quotaPaths.push(url.pathname);
     }
@@ -131,14 +130,8 @@ Bun.serve({
     if (req.method === "POST" && url.pathname.endsWith("/v1/chat/completions")) mockStats.chatRequests += 1;
 
     const vendorModelsPath = /^\/vendor-[a-z0-9-]+\/v1\/models$/.test(url.pathname);
-    const freePiModelsPath = url.pathname === "/inference/v1/models";
     const freePiToken = req.headers.get("authorization");
     const freePiTokenOk = freePiToken === "Bearer fixture-frepi-token" || freePiToken === "Bearer fixture-frepi-token-v2";
-    if (req.method === "GET" && freePiModelsPath) {
-      mockStats.freePiInferencePath = url.pathname;
-      if (!freePiTokenOk) return unauthorized();
-      return Response.json({ object: "list", data: [{ id: "mock-frepi-1" }, { id: "mock-frepi-2" }] });
-    }
     if (req.method === "GET" && (url.pathname === "/v1/models" || vendorModelsPath)) {
       if (!bearerOk && !apiKeyOk) return Response.json({ error: "invalid key" }, { status: 401 });
       const data = [
@@ -164,15 +157,16 @@ Bun.serve({
     }
 
     // ------------------------------------------------------------ free-pi
-    // /me validates the shared CLI token; /client-version is the catalog; the
-    // chat endpoint requires the CLI's identity headers and the raw model id.
+    // One origin serves everything: /me validates the shared CLI token,
+    // /client-version is the catalog, and /v1/chat/completions serves chat.
     if (req.method === "GET" && url.pathname === "/me") {
       const token = req.headers.get("authorization");
       if (token !== "Bearer fixture-frepi-token" && token !== "Bearer fixture-frepi-token-v2") return unauthorized();
       return Response.json({ handle: "fixture-user", guest: false });
     }
     if (req.method === "GET" && url.pathname === "/client-version") {
-      if (req.headers.get("authorization") !== "Bearer fixture-frepi-token") return unauthorized();
+      if (!freePiTokenOk) return unauthorized();
+      mockStats.freePiCatalogPath = url.pathname;
       return Response.json({
         min: "0.1.0",
         latest: "0.6.33",
@@ -224,17 +218,17 @@ Bun.serve({
       return Response.json({ code: "NOT_FOUND", message: "not found" }, { status: 404 });
     }
 
-    if (req.method === "POST" && url.pathname === "/inference/v1/chat/completions" && freePiTokenOk) {
-      mockStats.freePiInferenceChatPath = url.pathname;
+    if (req.method === "POST" && url.pathname === "/v1/chat/completions" && freePiTokenOk) {
+      mockStats.freePiChatPath = url.pathname;
       if (!req.headers.get("x-session-id")) {
         return Response.json({ error: { message: "missing x-session-id" } }, { status: 400 });
       }
-      if (req.headers.get("x-client-version") !== "0.6.33") {
+      if (!/^0\.6\.\d+$/.test(req.headers.get("x-client-version") ?? "")) {
         return Response.json({ error: { message: "bad x-client-version" } }, { status: 400 });
       }
       const body = (await req.json().catch(() => ({}))) as { model?: string; stream?: boolean };
       const model = body.model || "mock-frepi-1";
-      mockStats.freePiInferenceModel = model;
+      mockStats.freePiChatModel = model;
       mockStats.lastChatBody = body;
       mockStats.lastChatPath = url.pathname;
       mockStats.pathModels[url.pathname] = model;

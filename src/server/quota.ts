@@ -7,7 +7,7 @@ import { db } from "./db";
 import { decryptSecret } from "./crypto";
 import { ensureFreshToken } from "./oauth";
 import { miniMaxUserID, readMiniMaxUsage, saveMiniMaxUserID } from "./minimaxCode";
-import { QODER_HEADERS, QODER_ORIGIN } from "./providers/registry";
+import { FREEPI_ORIGIN, QODER_HEADERS, QODER_ORIGIN } from "./providers/registry";
 import type { ConnRow } from "./router";
 
 export type QuotaWindow = {
@@ -271,7 +271,7 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
   "free-pi": {
     authTypes: ["apikey"],
     run: async ({ token }) => {
-      const res = await fetch(quotaUrl("free-pi", "https://api.freepi.ai/me"), {
+      const res = await fetch(quotaUrl("free-pi", `${FREEPI_ORIGIN}/me`), {
         headers: { authorization: `Bearer ${token}`, accept: "application/json" },
         signal: AbortSignal.timeout(TIMEOUT),
       });

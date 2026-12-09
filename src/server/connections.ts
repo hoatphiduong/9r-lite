@@ -206,8 +206,7 @@ async function probe(row: ConnRow): Promise<ProbeResult> {
 
   try {
     if (def.modelsUrl) {
-      const modelsUrl = row.provider === "free-pi" ? `${base}/models` : def.modelsUrl;
-      const { res, json, text } = await fetchJson(modelsUrl, headers);
+      const { res, json, text } = await fetchJson(def.modelsUrl, headers);
       if (!res.ok) return { ok: false, status: res.status, message: (json?.error?.message ?? text).slice(0, 200) || `HTTP ${res.status}` };
       return { ok: true, status: res.status, models: parseModelList(json) };
     }

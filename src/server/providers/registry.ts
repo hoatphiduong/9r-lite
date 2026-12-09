@@ -55,17 +55,15 @@ const CLAUDE_BETA =
 const RISK =
   "Subscription OAuth may violate the provider's terms; connect only accounts you own and accept the risk.";
 
-// Free-Pi account/catalog calls and inference calls use different origins:
-// api.freepi.ai answers /me and /client-version, while the OpenAI-compatible
-// inference API lives on inference.freepi.ai under /v1.
+// Free-Pi serves account, catalog and inference from one origin: /me and
+// /client-version answer account and catalog calls, chat lives under /v1.
 export const FREEPI_ORIGIN = (process.env.FREEPI_BASE_URL || "https://api.freepi.ai")
   .replace(/\/+$/, "")
   .replace(/\/v1$/, "");
-// A mirror set through FREEPI_BASE_URL serves both halves, so it is reused when
-// no explicit inference URL is configured.
+// The CLI token is only accepted on this origin; inference.freepi.ai rejects it
+// with 401 "Invalid API key". FREEPI_INFERENCE_BASE_URL still overrides it.
 export const FREEPI_INFERENCE_BASE_URL = (
-  process.env.FREEPI_INFERENCE_BASE_URL ||
-  (process.env.FREEPI_BASE_URL ? `${FREEPI_ORIGIN}/v1` : "https://inference.freepi.ai/v1")
+  process.env.FREEPI_INFERENCE_BASE_URL || `${FREEPI_ORIGIN}/v1`
 )
   .replace(/\/+$/, "")
   .replace(/\/v1$/, "") + "/v1";
@@ -344,18 +342,16 @@ export const PROVIDERS: ProviderDef[] = [
     riskNote: RISK,
   },
   {
-    // Free-Pi's CLI account/catalog APIs use api.freepi.ai, but model lists and
-    // chat are served from the separate OpenAI-compatible inference host.
+    // Free-Pi answers account, catalog and chat on one origin: /client-version
+    // lists the models the token may use, /v1/chat/completions serves chat.
     id: "free-pi",
     label: "Free-Pi",
     auth: ["apikey"],
     format: "openai",
     baseUrl: FREEPI_INFERENCE_BASE_URL,
-    // Requests and model lists go to the inference API; token validation and
-    // catalog metadata continue to use FREEPI_ORIGIN.
-    modelsUrl: `${FREEPI_INFERENCE_BASE_URL}/models`,
+    modelsUrl: `${FREEPI_ORIGIN}/client-version`,
     headers: {
-      "x-client-version": process.env.FREEPI_CLIENT_VERSION || "0.6.33",
+      "x-client-version": process.env.FREEPI_CLIENT_VERSION || "0.6.28",
       "x-session-id": FREEPI_SESSION_ID,
     },
     models: [],

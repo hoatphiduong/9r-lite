@@ -2061,15 +2061,15 @@ check("node created", node.status === 201, node.data);
 
   const tested = await json(`/api/connections/${importedId}/test`, { method: "POST", cookie });
   check(
-    "free-pi connection uses its OpenAI inference endpoint and syncs models",
+    "free-pi connection syncs models from the account catalog",
     tested.status === 200 && Array.isArray(tested.data?.models) && tested.data.models.includes("mock-frepi-1"),
     tested.data
   );
-  const inferenceStats = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
+  const catalogStats = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
   check(
-    "free-pi inference model sync does not call account API host",
-    inferenceStats?.freePiInferencePath === "/inference/v1/models",
-    inferenceStats
+    "free-pi model sync reads the catalog on the account host",
+    catalogStats?.freePiCatalogPath === "/client-version",
+    catalogStats
   );
 
   const models = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${plaintextKey}` } });
@@ -2094,9 +2094,8 @@ check("node created", node.status === 201, node.data);
   );
   const frepiStats = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
   check(
-    "free-pi upstream received the unprefixed model at the inference host",
-    frepiStats?.freePiInferenceChatPath === "/inference/v1/chat/completions" &&
-      frepiStats?.freePiInferenceModel === "mock-frepi-1",
+    "free-pi upstream received the unprefixed model on the account host",
+    frepiStats?.freePiChatPath === "/v1/chat/completions" && frepiStats?.freePiChatModel === "mock-frepi-1",
     frepiStats
   );
 
