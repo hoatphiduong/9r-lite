@@ -58,6 +58,30 @@ test.describe("S04 endpoint and F07 keys", () => {
     await w.expectClean();
   });
 
+  test("F07-H2 copy multiple selected keys to the clipboard", async ({ page, context }) => {
+    const w = watchPage(page);
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: BASE_URL });
+    const created: { id: string; key: string }[] = [];
+    try {
+      for (const name of ["clip one", "clip two"]) {
+        const res = await page.request.post("/api/keys", { data: { name } });
+        const body = await res.json();
+        created.push({ id: body.item.id, key: body.key });
+      }
+      await page.goto("/dashboard/endpoint");
+      await page.getByRole("checkbox", { name: "Select clip one", exact: true }).check();
+      await page.getByRole("checkbox", { name: "Select clip two", exact: true }).check();
+      await page.getByRole("button", { name: "Copy selected (2)", exact: true }).click();
+      await expect(page.getByText("Copied 2 keys.", { exact: true })).toBeVisible();
+      const clip = (await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, "\n");
+      expect(clip.split("\n").sort()).toEqual(created.map((c) => c.key).sort());
+      for (const c of created) await expect(page.getByText(c.key, { exact: true })).toHaveCount(0);
+    } finally {
+      for (const c of created) await page.request.delete(`/api/keys/${c.id}`);
+    }
+    await w.expectClean();
+  });
+
   test("F07-N1 revoking a key removes it from the list", async ({ page }) => {
     const w = watchPage(page);
     await page.goto("/dashboard/endpoint");

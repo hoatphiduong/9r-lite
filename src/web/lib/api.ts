@@ -131,6 +131,8 @@ export type KeyItem = {
 
 export type DefaultKeyItem = KeyItem & { key: string };
 
+export type ExportedKey = { id: string; name: string | null; key: string };
+
 // ---------------------------------------------------------------- providers
 
 export type ProviderItem = {

@@ -81,6 +81,40 @@ keysRoutes.get("/defaults", (c) => {
   });
 });
 
+// Keys stay encrypted at rest, so exporting hands back the plaintext of exactly
+// the ids the owner ticked. The session gate is the only guard on this route.
+keysRoutes.post("/export", async (c) => {
+  let body: { ids?: unknown };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_body" }, 400);
+  }
+  const ids = Array.isArray(body.ids)
+    ? [...new Set(body.ids.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean))]
+    : [];
+  if (!ids.length) {
+    return c.json({ error: "no_keys_selected", message: "Select at least one key to export." }, 400);
+  }
+  if (ids.length > 200) {
+    return c.json({ error: "too_many_keys", message: "Export at most 200 keys at once." }, 400);
+  }
+  const rows = db
+    .query(`SELECT id, name, key_enc FROM api_keys WHERE id IN (${ids.map(() => "?").join(", ")})`)
+    .all(...ids) as { id: string; name: string | null; key_enc: string }[];
+  return c.json({
+    items: rows.map((row) => {
+      let key = "";
+      try {
+        key = decryptSecret(row.key_enc);
+      } catch {
+        key = "";
+      }
+      return { id: row.id, name: row.name, key };
+    }),
+  });
+});
+
 keysRoutes.post("/", async (c) => {
   let body: { name?: unknown; accessRestricted?: unknown; accessAllow?: unknown };
   try {

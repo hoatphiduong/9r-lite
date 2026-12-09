@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useAutoRefresh } from "../lib/useAutoRefresh";
-import { Info, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react";
-import { api, ApiError, DefaultKeyItem, formatDate, KeyItem, Settings } from "../lib/api";
+import { Copy, Info, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import { api, ApiError, DefaultKeyItem, ExportedKey, formatDate, KeyItem, Settings } from "../lib/api";
 import {
   Alert,
   Badge,
@@ -23,6 +23,27 @@ import {
 } from "../components/ui";
 
 const maskKey = (last4: string | null) => `sk-9r-${"•".repeat(24)}${last4 ?? "????"}`;
+
+// The async clipboard API is missing on plain http origins, so fall back to a
+// throwaway textarea the copy command can still read.
+async function writeClipboard(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return;
+  } catch {
+    /* fall through to the legacy path */
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.readOnly = true;
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.select();
+  const copied = document.execCommand("copy");
+  document.body.removeChild(area);
+  if (!copied) throw new Error("The clipboard is not available in this browser.");
+}
 
 function parseAllow(text: string): string[] {
   return text
@@ -56,6 +77,12 @@ export default function Endpoint() {
 
   const [deleting, setDeleting] = useState<KeyItem | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [copyBusy, setCopyBusy] = useState(false);
+  // Ids that vanished from the list must not reach the export call.
+  const selectedIds = keys.filter((k) => selected.has(k.id)).map((k) => k.id);
+  const allSelected = keys.length > 0 && selectedIds.length === keys.length;
 
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
@@ -186,6 +213,37 @@ export default function Endpoint() {
     }
   };
 
+  const toggleSelected = (id: string, next: boolean) => {
+    setSelected((current) => {
+      const updated = new Set(current);
+      if (next) updated.add(id);
+      else updated.delete(id);
+      return updated;
+    });
+  };
+
+  const copySelected = async () => {
+    if (!selectedIds.length || copyBusy) return;
+    setCopyBusy(true);
+    try {
+      const res = await api<{ items: ExportedKey[] }>("/api/keys/export", {
+        method: "POST",
+        json: { ids: selectedIds },
+      });
+      const keysText = res.items.map((item) => item.key).filter(Boolean);
+      if (!keysText.length) {
+        toast.push("Those keys could not be decrypted on this install.", "error");
+        return;
+      }
+      await writeClipboard(keysText.join("\n"));
+      toast.push(`Copied ${keysText.length} key${keysText.length === 1 ? "" : "s"}.`);
+    } catch (err) {
+      toast.push(err instanceof ApiError ? err.message : "Could not copy the keys.", "error");
+    } finally {
+      setCopyBusy(false);
+    }
+  };
+
   const baseUrl = currentBaseUrl;
   const openaiSnippet = `curl ${baseUrl}/chat/completions \\
   -H "Authorization: Bearer YOUR_KEY" \\
@@ -278,9 +336,20 @@ export default function Endpoint() {
               <h2 className="text-md font-semibold">API keys</h2>
               <p className="text-sm text-text-muted">Client keys for the gateway.</p>
             </div>
-            <Button size="sm" onClick={() => setCreateOpen(true)}>
-              <Plus className="size-3.5" /> Create key
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={selectedIds.length === 0}
+                loading={copyBusy}
+                onClick={() => void copySelected()}
+              >
+                <Copy className="size-3.5" /> Copy selected ({selectedIds.length})
+              </Button>
+              <Button size="sm" onClick={() => setCreateOpen(true)}>
+                <Plus className="size-3.5" /> Create key
+              </Button>
+            </div>
           </div>
 
           {defaultKeys.length > 0 && (
@@ -337,44 +406,64 @@ export default function Endpoint() {
                 }
               />
             ) : (
-              <ul className="divide-y divide-border">
-                {keys.map((key) => (
-                  <li key={key.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <p className="text-sm font-semibold">{key.name}</p>
-                        {key.isDefault && <Badge>default</Badge>}
-                        {!key.isActive && <StatusBadge>Revoked</StatusBadge>}
-                        {key.accessRestricted && (
-                          <Badge tone="warning">
-                            <ShieldCheck className="size-3" /> {key.accessAllow.length || 0} allowed
-                          </Badge>
-                        )}
+              <>
+                <label className="mb-2 flex w-fit items-center gap-2 text-xs text-text-muted">
+                  <input
+                    type="checkbox"
+                    className="size-4 accent-accent"
+                    checked={allSelected}
+                    onChange={(e) => setSelected(e.target.checked ? new Set(keys.map((k) => k.id)) : new Set())}
+                  />
+                  Select all
+                </label>
+                <ul className="divide-y divide-border">
+                  {keys.map((key) => (
+                    <li key={key.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                      <div className="flex min-w-0 items-center gap-3">
+                        <input
+                          type="checkbox"
+                          className="size-4 shrink-0 accent-accent"
+                          aria-label={`Select ${key.name ?? "key"}`}
+                          checked={selected.has(key.id)}
+                          onChange={(e) => toggleSelected(key.id, e.target.checked)}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-semibold">{key.name}</p>
+                            {key.isDefault && <Badge>default</Badge>}
+                            {!key.isActive && <StatusBadge>Revoked</StatusBadge>}
+                            {key.accessRestricted && (
+                              <Badge tone="warning">
+                                <ShieldCheck className="size-3" /> {key.accessAllow.length || 0} allowed
+                              </Badge>
+                            )}
+                          </div>
+                          <code className="mt-0.5 block truncate font-mono text-xs text-text-muted">
+                            {maskKey(key.last4)}
+                          </code>
+                          <p className="mt-1 text-xs text-text-faint">
+                            Created {formatDate(key.createdAt)}
+                            {key.lastUsedAt ? ` · last used ${formatDate(key.lastUsedAt)}` : " · never used"}
+                          </p>
+                        </div>
                       </div>
-                      <code className="mt-0.5 block truncate font-mono text-xs text-text-muted">
-                        {maskKey(key.last4)}
-                      </code>
-                      <p className="mt-1 text-xs text-text-faint">
-                        Created {formatDate(key.createdAt)}
-                        {key.lastUsedAt ? ` · last used ${formatDate(key.lastUsedAt)}` : " · never used"}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <IconButton label={`Manage access for ${key.name}`} onClick={() => openAccess(key)}>
-                        <ShieldCheck className="size-4" />
-                      </IconButton>
-                      <Toggle
-                        checked={key.isActive}
-                        label={`Enable ${key.name}`}
-                        onChange={(next) => void toggleKey(key, next)}
-                      />
-                      <IconButton label={`Revoke ${key.name}`} onClick={() => setDeleting(key)}>
-                        <Trash2 className="size-4" />
-                      </IconButton>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+                      <div className="flex items-center gap-2">
+                        <IconButton label={`Manage access for ${key.name}`} onClick={() => openAccess(key)}>
+                          <ShieldCheck className="size-4" />
+                        </IconButton>
+                        <Toggle
+                          checked={key.isActive}
+                          label={`Enable ${key.name}`}
+                          onChange={(next) => void toggleKey(key, next)}
+                        />
+                        <IconButton label={`Revoke ${key.name}`} onClick={() => setDeleting(key)}>
+                          <Trash2 className="size-4" />
+                        </IconButton>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </>
             )}
           </div>
         </Card>
