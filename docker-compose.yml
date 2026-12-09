@@ -25,6 +25,7 @@ services:
       # Optional Free-Pi import. Either mount the host CLI store read-only (see
       # the volume below) or point this at a copied credentials.json.
       FREEPI_BASE_URL: ${FREEPI_BASE_URL:-}
+      FREEPI_INFERENCE_BASE_URL: ${FREEPI_INFERENCE_BASE_URL:-}
       FREEPI_CREDENTIALS_PATH: ${FREEPI_CREDENTIALS_PATH:-}
     volumes:
       - 9r-data:/app/data

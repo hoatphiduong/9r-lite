@@ -27,6 +27,7 @@ import { buildExec, callUpstream, redactUrl, UpstreamTimeoutError, type Exec } f
 import { applyTokenSavers } from "./token-saver";
 import { compressionMode } from "./compression";
 import { estimatedUsage, recordRequestDetail, recordUsage, type UsageStatus } from "./usage";
+import { storeGroqRateLimits } from "./quota";
 import { estimateMessagesTokens, sseStream, SSE_HEADERS, type Usage } from "./translate/sse";
 import {
   claudeResponseToOpenAI,
@@ -487,6 +488,8 @@ async function attemptOnce(
     }
     return { done: false, failure: { status: 502, message: "Could not reach the upstream provider." } };
   }
+
+  if (conn?.provider === "groq") await storeGroqRateLimits(conn, upstream.headers);
 
   if (!upstream.ok) {
     const text = await upstream.text().catch(() => "");

@@ -33,13 +33,21 @@ function resetIn(ms: number | null): string | null {
   return `resets in ${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
+function quotaValue(value: number, unit?: string): string {
+  const formatted = unit === "USD" ? `$${value.toFixed(2)}` : new Intl.NumberFormat().format(value);
+  return unit && unit !== "USD" && unit !== "credits" ? `${formatted} ${unit}` : formatted;
+}
+
 function WindowBar({ item, win }: { item: QuotaItem; win: QuotaWindow }) {
   const percent = Math.min(100, Math.max(0, Math.round(win.usedPercent)));
+  const hasExact = typeof win.remaining === "number" && typeof win.limit === "number";
   return (
     <div>
       <div className="flex items-baseline justify-between gap-3 text-xs">
         <span className="text-text-muted">{win.label}</span>
-        <span className="tabular-nums text-text">{percent}%</span>
+        <span className="tabular-nums text-text">
+          {hasExact ? `${quotaValue(win.remaining!, win.unit)} remaining / ${quotaValue(win.limit!, win.unit)}` : `${percent}% used`}
+        </span>
       </div>
       <div
         className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-surface-2"
@@ -362,7 +370,9 @@ export default function Quota() {
                                     <WindowBar key={win.id} item={item} win={win} />
                                   ))}
                                   {item.providerQuota.windows.length === 0 && (
-                                    <p className="text-xs text-text-muted">The provider reported no windows.</p>
+                                    <p className="text-xs text-text-muted">
+                                      {item.providerQuota.note ?? "The provider returned no numeric quota for this key."}
+                                    </p>
                                   )}
                                   <p className="text-xs text-text-faint">
                                     {item.providerQuota.plan ? `${item.providerQuota.plan} · ` : ""}
@@ -373,7 +383,10 @@ export default function Quota() {
                             ) : item.quotaSupported ? (
                               <span className="text-xs text-text-muted">Not synced yet — Refresh</span>
                             ) : (
-                              <span className="text-xs text-text-faint">Gateway counters only</span>
+                              <div className="max-w-[240px]">
+                                <span className="text-xs text-text-faint">Gateway counters only</span>
+                                {item.quotaNote && <p className="mt-1 text-xs text-text-muted">{item.quotaNote}</p>}
+                              </div>
                             )}
                             {item.provider.startsWith("minimax-code") && (
                               <div className="mt-3 max-w-[240px] space-y-1.5 border-t border-border pt-2">

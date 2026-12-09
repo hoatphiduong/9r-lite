@@ -35,7 +35,13 @@ providersRoutes.get("/", (c) => {
         executable: isExecutable(p),
         connected: byProvider.get(p.id) ?? 0,
         oauth: p.oauth
-          ? { kind: p.oauth.kind, available: capability?.ok ?? false, reason: capability?.reason ?? null }
+          ? {
+              kind: p.oauth.kind,
+              available: capability?.ok ?? false,
+              reason: capability?.reason ?? null,
+              loopback: !!p.oauth.loopbackCallback,
+              loopbackPort: p.oauth.loopbackCallback?.port || null,
+            }
           : null,
         models: p.models,
       };
@@ -80,7 +86,7 @@ oauthRoutes.post("/:provider/start", async (c) => {
       return c.json(flow);
     }
     const flow = await startCodeFlow(provider, new URL(c.req.url).origin);
-    return c.json(flow);
+    return c.json({ ...flow, ...(flow.loopbackPort ? { loopback: true } : {}) });
   } catch (e) {
     return c.json({ error: "oauth_start_failed", message: e instanceof Error ? e.message : "Could not start sign-in." }, 502);
   }

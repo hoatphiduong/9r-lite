@@ -8,7 +8,20 @@ const mockStats: {
   lastChatBody: unknown;
   lastChatPath: string | null;
   pathModels: Record<string, string | null>;
-} = { chatRequests: 0, lastChatBody: null, lastChatPath: null, pathModels: {} };
+  freePiInferencePath: string | null;
+  freePiInferenceChatPath: string | null;
+  freePiInferenceModel: string | null;
+  quotaPaths: string[];
+} = {
+  chatRequests: 0,
+  lastChatBody: null,
+  lastChatPath: null,
+  pathModels: {},
+  freePiInferencePath: null,
+  freePiInferenceChatPath: null,
+  freePiInferenceModel: null,
+  quotaPaths: [],
+};
 
 const enc = new TextEncoder();
 
@@ -94,6 +107,23 @@ Bun.serve({
   port: PORT,
   async fetch(req) {
     const url = new URL(req.url);
+    if (url.pathname.startsWith("/inference/")) mockStats.freePiInferencePath = url.pathname;
+    if (["/free-pi/me", "/openrouter/key", "/groq/limits"].includes(url.pathname)) {
+      mockStats.quotaPaths.push(url.pathname);
+    }
+    if (url.pathname === "/groq/v1/models") {
+      return new Response(JSON.stringify({ data: [{ id: "mock-groq" }] }), {
+        headers: {
+          "content-type": "application/json",
+          "x-ratelimit-limit-requests": "14400",
+          "x-ratelimit-remaining-requests": "14370",
+          "x-ratelimit-reset-requests": "2m59.56s",
+          "x-ratelimit-limit-tokens": "18000",
+          "x-ratelimit-remaining-tokens": "17997",
+          "x-ratelimit-reset-tokens": "7.66s",
+        },
+      });
+    }
     const bearerOk = req.headers.get("authorization") === "Bearer test-key";
     const apiKeyOk = req.headers.get("x-api-key") === "test-key";
 
@@ -101,6 +131,14 @@ Bun.serve({
     if (req.method === "POST" && url.pathname.endsWith("/v1/chat/completions")) mockStats.chatRequests += 1;
 
     const vendorModelsPath = /^\/vendor-[a-z0-9-]+\/v1\/models$/.test(url.pathname);
+    const freePiModelsPath = url.pathname === "/inference/v1/models";
+    const freePiToken = req.headers.get("authorization");
+    const freePiTokenOk = freePiToken === "Bearer fixture-frepi-token" || freePiToken === "Bearer fixture-frepi-token-v2";
+    if (req.method === "GET" && freePiModelsPath) {
+      mockStats.freePiInferencePath = url.pathname;
+      if (!freePiTokenOk) return unauthorized();
+      return Response.json({ object: "list", data: [{ id: "mock-frepi-1" }, { id: "mock-frepi-2" }] });
+    }
     if (req.method === "GET" && (url.pathname === "/v1/models" || vendorModelsPath)) {
       if (!bearerOk && !apiKeyOk) return Response.json({ error: "invalid key" }, { status: 401 });
       const data = [
@@ -129,7 +167,8 @@ Bun.serve({
     // /me validates the shared CLI token; /client-version is the catalog; the
     // chat endpoint requires the CLI's identity headers and the raw model id.
     if (req.method === "GET" && url.pathname === "/me") {
-      if (req.headers.get("authorization") !== "Bearer fixture-frepi-token") return unauthorized();
+      const token = req.headers.get("authorization");
+      if (token !== "Bearer fixture-frepi-token" && token !== "Bearer fixture-frepi-token-v2") return unauthorized();
       return Response.json({ handle: "fixture-user", guest: false });
     }
     if (req.method === "GET" && url.pathname === "/client-version") {
@@ -143,7 +182,50 @@ Bun.serve({
         ],
       });
     }
-    if (req.method === "POST" && url.pathname === "/v1/chat/completions" && req.headers.get("authorization") === "Bearer fixture-frepi-token") {
+    if (req.method === "POST" && url.pathname === "/groq/openai/v1/chat/completions" && req.headers.get("authorization") === "Bearer groq-quota-key") {
+      return new Response(JSON.stringify({ id: "chatcmpl-groq", object: "chat.completion", model: "mock-groq", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }), {
+        headers: {
+          "content-type": "application/json",
+          "x-ratelimit-limit-requests": "14400",
+          "x-ratelimit-remaining-requests": "14370",
+          "x-ratelimit-reset-requests": "2m59.56s",
+          "x-ratelimit-limit-tokens": "18000",
+          "x-ratelimit-remaining-tokens": "17997",
+          "x-ratelimit-reset-tokens": "7.66s",
+        },
+      });
+    }
+    // ------------------------------------------------------------ qoder (PAT)
+    if (url.pathname.startsWith("/qoder/")) {
+      if (req.headers.get("authorization") !== "Bearer qoder-pat-key") {
+        return Response.json({ code: "TOKEN_INVALID", message: "invalid token" }, { status: 401 });
+      }
+      if (req.headers.get("x-qoder-region") !== "2") {
+        return Response.json({ code: "REGION_MISSING", message: "missing region" }, { status: 400 });
+      }
+      if (req.method === "GET" && url.pathname === "/qoder/qsvr/v1/models") {
+        return Response.json({ object: "list", data: [{ id: "qoder-max" }, { id: "qoder-auto" }] });
+      }
+      if (req.method === "POST" && url.pathname === "/qoder/qsvr/v1/chat/completions") {
+        const body = (await req.json().catch(() => ({}))) as { model?: string; stream?: boolean };
+        const model = body.model || "qoder-max";
+        mockStats.pathModels[url.pathname] = model;
+        return Response.json({
+          id: "chatcmpl-qoder",
+          object: "chat.completion",
+          model,
+          choices: [{ index: 0, message: { role: "assistant", content: "pong-qoder" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+        });
+      }
+      if (req.method === "GET" && url.pathname === "/qoder/quota/usage") {
+        return Response.json({ credits_available: 1200, credits_used: 300, plan: "Pro" });
+      }
+      return Response.json({ code: "NOT_FOUND", message: "not found" }, { status: 404 });
+    }
+
+    if (req.method === "POST" && url.pathname === "/inference/v1/chat/completions" && freePiTokenOk) {
+      mockStats.freePiInferenceChatPath = url.pathname;
       if (!req.headers.get("x-session-id")) {
         return Response.json({ error: { message: "missing x-session-id" } }, { status: 400 });
       }
@@ -152,6 +234,7 @@ Bun.serve({
       }
       const body = (await req.json().catch(() => ({}))) as { model?: string; stream?: boolean };
       const model = body.model || "mock-frepi-1";
+      mockStats.freePiInferenceModel = model;
       mockStats.lastChatBody = body;
       mockStats.lastChatPath = url.pathname;
       mockStats.pathModels[url.pathname] = model;
@@ -669,6 +752,35 @@ Bun.serve({
         },
       });
     }
+    if (req.method === "GET" && url.pathname === "/free-pi/me") {
+      const token = req.headers.get("authorization");
+      if (token !== "Bearer fixture-frepi-token" && token !== "Bearer fixture-frepi-token-v2") return unauthorized();
+      return Response.json({
+        handle: "fixture-user",
+        tier: "standard",
+        remaining_credits_today: 3500,
+        allowance_credits: 4000,
+        remaining_usd_today: 0.21,
+        cap_usd_today: 0.3,
+        refill_at: Date.now() + 86_400_000,
+        credit_usd: 5,
+      });
+    }
+    if (req.method === "GET" && url.pathname === "/openrouter/key") {
+      if (req.headers.get("authorization") !== "Bearer openrouter-quota-key") return unauthorized();
+      return Response.json({
+        data: {
+          limit: 20,
+          usage: 5.5,
+          limit_remaining: 14.5,
+          is_free_tier: false,
+        },
+      });
+    }
+    if (req.method === "GET" && url.pathname === "/groq/limits") {
+      return Response.json({ error: { message: "Quota is available in the Groq Console." } }, { status: 501 });
+    }
+
     if (req.method === "GET" && url.pathname === "/oneaiapikey/subscription") {
       if (req.headers.get("authorization") !== "Bearer oneai-key") return unauthorized();
       return Response.json({

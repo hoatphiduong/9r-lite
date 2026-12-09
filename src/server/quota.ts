@@ -7,15 +7,83 @@ import { db } from "./db";
 import { decryptSecret } from "./crypto";
 import { ensureFreshToken } from "./oauth";
 import { miniMaxUserID, readMiniMaxUsage, saveMiniMaxUserID } from "./minimaxCode";
+import { QODER_HEADERS, QODER_ORIGIN } from "./providers/registry";
 import type { ConnRow } from "./router";
 
-export type QuotaWindow = { id: string; label: string; usedPercent: number; resetsAt: number | null };
-export type QuotaSnapshot = { windows: QuotaWindow[]; plan: string | null; fetchedAt: number; error: string | null };
+export type QuotaWindow = {
+  id: string;
+  label: string;
+  usedPercent: number;
+  resetsAt: number | null;
+  used?: number;
+  limit?: number;
+  remaining?: number;
+  unit?: string;
+};
+export type QuotaFetcherResult = {
+  windows: QuotaWindow[];
+  plan?: string | null;
+  note?: string | null;
+};
+export function normalizeQuotaAccount(data: any, unit: string, windowPrefix = "account"): QuotaWindow[] {
+  const used = Number(data?.usage ?? data?.used ?? data?.total_usage);
+  const limit = Number(data?.limit ?? data?.hard_limit ?? data?.system_hard_limit_usd ?? data?.limit_total);
+  const remaining = Number(data?.limit_remaining ?? data?.remaining ?? data?.balance ?? (limit - used));
+  if (![used, limit, remaining].every(Number.isFinite) || limit < 0) return [];
+  if (limit === 0 && remaining === 0) return [];
+  return [{
+    id: windowPrefix,
+    label: unit === "USD" ? "Account credit" : "Account quota",
+    usedPercent: limit > 0 ? pct((used / limit) * 100) : 0,
+    resetsAt: null,
+    used: Math.max(0, used),
+    limit: Math.max(0, limit),
+    remaining: Math.max(0, remaining),
+    unit,
+  }];
+}
+export type QuotaSnapshot = { windows: QuotaWindow[]; plan: string | null; note?: string | null; fetchedAt: number; error: string | null };
+
+function firstNumber(...values: unknown[]): number | null {
+  for (const value of values) {
+    const n = Number(value);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+/** Qoder reports credits as available + used; the total is derived when absent. */
+export function qoderCreditWindows(payload: any): QuotaWindow[] {
+  const candidates = [payload?.credits, payload?.quota, payload?.usage, payload?.data?.credits, payload?.data, payload];
+  for (const src of candidates) {
+    if (!src || typeof src !== "object") continue;
+    const remaining = firstNumber(src.credits_available, src.available_credits, src.creditsAvailable, src.available, src.remaining);
+    const used = firstNumber(src.credits_used, src.used_credits, src.creditsUsed, src.used);
+    if (remaining === null && used === null) continue;
+    const limit =
+      firstNumber(src.credits_limit, src.credit_limit, src.total_credits, src.totalCredits, src.limit) ??
+      (remaining !== null && used !== null ? remaining + used : null);
+    const left = remaining ?? (limit !== null && used !== null ? limit - used : 0);
+    return [
+      {
+        id: "credits",
+        label: "Credits",
+        usedPercent: limit && limit > 0 ? pct(((limit - left) / limit) * 100) : 0,
+        resetsAt: toMs(src.reset_at ?? src.resets_at ?? payload?.reset_at),
+        used: Math.max(0, limit !== null ? limit - left : (used ?? 0)),
+        limit: limit !== null ? Math.max(0, limit) : Math.max(0, left),
+        remaining: Math.max(0, left),
+        unit: "credits",
+      },
+    ];
+  }
+  return [];
+}
 
 type FetchCtx = { conn: ConnRow; data: Record<string, any>; token: string };
 type QuotaFetcher = {
   authTypes: ("oauth" | "apikey")[];
-  run: (ctx: FetchCtx) => Promise<{ windows: QuotaWindow[]; plan?: string | null }>;
+  run: (ctx: FetchCtx) => Promise<QuotaFetcherResult>;
 };
 
 const TIMEOUT = 8000;
@@ -200,6 +268,36 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
     },
   },
 
+  "free-pi": {
+    authTypes: ["apikey"],
+    run: async ({ token }) => {
+      const res = await fetch(quotaUrl("free-pi", "https://api.freepi.ai/me"), {
+        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+        signal: AbortSignal.timeout(TIMEOUT),
+      });
+      const json = await readJson(res);
+      if (!res.ok) throw new Error(failMessage(json, res.status));
+      const windows: QuotaWindow[] = [];
+      const credits = normalizeQuotaAccount(
+        { used: Number(json.allowance_credits) - Number(json.remaining_credits_today), limit: json.allowance_credits, remaining: json.remaining_credits_today },
+        "credits",
+        "daily_credits"
+      );
+      if (credits.length) windows.push({ ...credits[0], label: "Daily credits", resetsAt: toMs(json.refill_at) });
+      const usd = normalizeQuotaAccount(
+        { used: Number(json.cap_usd_today) - Number(json.remaining_usd_today), limit: json.cap_usd_today, remaining: json.remaining_usd_today },
+        "USD",
+        "daily_usd"
+      );
+      if (usd.length) windows.push({ ...usd[0], label: "Daily spend", resetsAt: toMs(json.refill_at) });
+      const credit = Number(json.credit_usd);
+      if (Number.isFinite(credit)) {
+        windows.push({ id: "wallet", label: "Wallet balance", usedPercent: 0, resetsAt: null, used: 0, limit: credit, remaining: credit, unit: "USD" });
+      }
+      return { windows, plan: typeof json.tier === "string" ? `Free-Pi · ${json.tier}` : "Free-Pi" };
+    },
+  },
+
   openrouter: {
     authTypes: ["apikey"],
     run: async ({ token }) => {
@@ -214,9 +312,22 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
       const limit = Number(data.limit);
       const usage = Number(data.usage);
       if (Number.isFinite(limit) && limit > 0 && Number.isFinite(usage)) {
-        windows.push({ id: "credits", label: "Credits", usedPercent: pct((usage / limit) * 100), resetsAt: null });
+        windows.push({
+          id: "credits",
+          label: "Credits",
+          usedPercent: pct((usage / limit) * 100),
+          resetsAt: null,
+          used: usage,
+          limit,
+          remaining: Math.max(0, data.limit_remaining !== undefined ? Number(data.limit_remaining) : limit - usage),
+          unit: "USD",
+        });
       }
-      return { windows, plan: data.is_free_tier ? "Free tier" : null };
+      return {
+        windows,
+        plan: data.is_free_tier ? "Free tier" : null,
+        note: windows.length ? null : "Balance and credit limit are not available for this API key.",
+      };
     },
   },
 
@@ -243,6 +354,10 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
           label: "Daily spend",
           usedPercent: pct((usdUsed / usdLimit) * 100),
           resetsAt,
+          used: usdUsed,
+          limit: usdLimit,
+          remaining: Math.max(0, usdLimit - usdUsed),
+          unit: "USD",
         });
       }
       const reqLimit = Number(data.requests_per_day);
@@ -253,6 +368,10 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
           label: "Daily requests",
           usedPercent: pct((reqUsed / reqLimit) * 100),
           resetsAt,
+          used: reqUsed,
+          limit: reqLimit,
+          remaining: Math.max(0, reqLimit - reqUsed),
+          unit: "requests",
         });
       }
       return { windows, plan: data.free ? "Free plan" : "Credits" };
@@ -299,6 +418,39 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
       return { windows, plan };
     },
   },
+  qoder: {
+    authTypes: ["apikey"],
+    run: async ({ token }) => {
+      const res = await fetch(quotaUrl("qoder", `${QODER_ORIGIN}/api/v2/quota/usage`), {
+        headers: { authorization: `Bearer ${token}`, accept: "application/json", ...QODER_HEADERS },
+        signal: AbortSignal.timeout(TIMEOUT),
+      });
+      const json = await readJson(res);
+      if (!res.ok) throw new Error(failMessage(json, res.status));
+      const windows = qoderCreditWindows(json);
+      const bundle = json?.data ?? json;
+      const plan = [bundle?.plan, bundle?.plan_name, bundle?.tier, bundle?.planName].find((v) => typeof v === "string" && v);
+      return {
+        windows,
+        plan: typeof plan === "string" ? plan : null,
+        note: windows.length ? null : "Qoder returned no credit numbers for this token; open the Qoder dashboard to check the balance.",
+      };
+    },
+  },
+  groq: {
+    authTypes: ["apikey"],
+    run: async ({ conn }) => {
+      const cached = storedQuota(conn.id);
+      const windows = Array.isArray(cached?.windows) ? cached.windows : [];
+      return {
+        windows,
+        plan: null,
+        note: windows.length
+          ? "Most recent Groq rate-limit headers from a request; these are request-scoped limits, not account billing balance."
+          : "Send a request through this key to capture Groq rate-limit headers.",
+      };
+    },
+  },
   // MiniMax Code's account API is signed per call (see minimaxCode.ts), and
   // its origin can be overridden with PROVIDER_<ID>_QUOTA_URL /
   // PROVIDER_<ID>_PLAN_URL for tests.
@@ -326,6 +478,22 @@ export function quotaSupported(provider: string, authType?: string): boolean {
   return !authType || fetcher.authTypes.includes(authType as "oauth" | "apikey");
 }
 
+export function providerQuotaNote(provider: string): string | null {
+  if (provider === "groq") {
+    return "Shows the most recent Groq rate-limit headers seen on requests; check Groq Console for current limits before sending traffic.";
+  }
+  if (provider === "free-pi") {
+    return "Import your Free-Pi CLI login to read your remaining daily credits and wallet balance.";
+  }
+  if (provider === "qoder") {
+    return "Add a Qoder personal access token as the key to read your remaining Credits.";
+  }
+  if (provider === "openrouter") {
+    return "Unlimited keys do not have a numeric remaining balance; set a key limit in OpenRouter Settings for an exact remaining amount.";
+  }
+  return null;
+}
+
 export function storedQuota(connectionId: string): QuotaSnapshot | null {
   const row = db
     .query("SELECT data, fetched_at, error FROM quota_state WHERE connection_id = ?")
@@ -340,6 +508,7 @@ export function storedQuota(connectionId: string): QuotaSnapshot | null {
   return {
     windows: Array.isArray(data.windows) ? data.windows : [],
     plan: typeof data.plan === "string" ? data.plan : null,
+    note: typeof data.note === "string" ? data.note : null,
     fetchedAt: row.fetched_at,
     error: row.error,
   };
@@ -350,12 +519,66 @@ async function readToken(conn: ConnRow, data: Record<string, any>): Promise<stri
   return data.apiKeyEnc ? decryptSecret(data.apiKeyEnc) : "";
 }
 
+export async function storeGroqRateLimits(conn: ConnRow, headers: Headers): Promise<void> {
+  if (conn.provider !== "groq") return;
+  const specs = [
+    { id: "requests", label: "Daily requests", prefix: "requests", unit: "requests" },
+    { id: "tokens", label: "Tokens per minute", prefix: "tokens", unit: "tokens" },
+  ];
+  const windows: QuotaWindow[] = [];
+  for (const spec of specs) {
+    const limit = Number(headers.get(`x-ratelimit-limit-${spec.prefix}`));
+    const remaining = Number(headers.get(`x-ratelimit-remaining-${spec.prefix}`));
+    if (!Number.isFinite(limit) || !Number.isFinite(remaining) || limit < 0 || remaining < 0) continue;
+    const reset = headers.get(`x-ratelimit-reset-${spec.prefix}`);
+    windows.push({
+      id: spec.id,
+      label: spec.label,
+      usedPercent: limit > 0 ? pct(((limit - remaining) / limit) * 100) : 0,
+      resetsAt: reset ? Date.now() + durationMs(reset) : null,
+      used: Math.max(0, limit - remaining),
+      limit,
+      remaining: Math.min(limit, remaining),
+      unit: spec.unit,
+    });
+  }
+  if (!windows.length) return;
+  const now = Date.now();
+  const data = { windows, plan: null, note: "Most recent Groq rate-limit headers from a request; these are request-scoped limits, not account billing balance." };
+  db.run(
+    `INSERT INTO quota_state (connection_id, provider, data, fetched_at, error) VALUES (?, ?, ?, ?, NULL)
+     ON CONFLICT(connection_id) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at, error = NULL`,
+    [conn.id, conn.provider, JSON.stringify(data), now]
+  );
+}
+
+function durationMs(value: string): number {
+  const match = value.match(/([\d.]+)(ms|s|m|h|d)/g);
+  if (!match) {
+    const seconds = Number(value);
+    return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0;
+  }
+  return match.reduce((total, part) => {
+    const parsed = part.match(/^([\d.]+)(ms|s|m|h|d)$/);
+    if (!parsed) return total;
+    const amount = Number(parsed[1]);
+    const factor: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+    return total + amount * factor[parsed[2]];
+  }, 0);
+}
+
 export async function syncConnectionQuota(conn: ConnRow): Promise<QuotaSnapshot> {
   const now = Date.now();
   const fetcher = QUOTA_FETCHERS[conn.provider];
   let snapshot: QuotaSnapshot;
   if (!fetcher || !fetcher.authTypes.includes(conn.auth_type as "oauth" | "apikey")) {
-    snapshot = { windows: [], plan: null, fetchedAt: now, error: "No provider usage API for this connection." };
+    snapshot = {
+      windows: [],
+      plan: null,
+      note: providerQuotaNote(conn.provider),
+      fetchedAt: now,
+      error: "No provider usage API for this connection.",
+    };
     return snapshot;
   }
   try {
@@ -363,13 +586,25 @@ export async function syncConnectionQuota(conn: ConnRow): Promise<QuotaSnapshot>
     const token = await readToken(conn, data);
     if (!token) throw new Error("Connection has no credentials.");
     const out = await fetcher.run({ conn, data, token });
-    snapshot = { windows: out.windows, plan: out.plan ?? null, fetchedAt: now, error: null };
+    snapshot = {
+      windows: out.windows,
+      plan: out.plan ?? null,
+      note: out.note ?? (out.windows.length ? null : providerQuotaNote(conn.provider)),
+      fetchedAt: now,
+      error: null,
+    };
   } catch (e) {
     // A failed read must not make a used-up account look healthy again: keep the
     // last good windows and only record the error.
     const error = e instanceof Error ? e.message.slice(0, 300) : "Quota read failed.";
     const previous = storedQuota(conn.id);
-    snapshot = { windows: previous?.windows ?? [], plan: previous?.plan ?? null, fetchedAt: now, error };
+    snapshot = {
+      windows: previous?.windows ?? [],
+      plan: previous?.plan ?? null,
+      note: previous?.note ?? providerQuotaNote(conn.provider),
+      fetchedAt: now,
+      error,
+    };
     if (previous) {
       db.run("UPDATE quota_state SET error = ? WHERE connection_id = ?", [error, conn.id]);
       return snapshot;
@@ -379,7 +614,7 @@ export async function syncConnectionQuota(conn: ConnRow): Promise<QuotaSnapshot>
     `INSERT INTO quota_state (connection_id, provider, data, fetched_at, error) VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(connection_id) DO UPDATE SET
        provider = excluded.provider, data = excluded.data, fetched_at = excluded.fetched_at, error = excluded.error`,
-    [conn.id, conn.provider, JSON.stringify({ windows: snapshot.windows, plan: snapshot.plan }), now, snapshot.error]
+    [conn.id, conn.provider, JSON.stringify({ windows: snapshot.windows, plan: snapshot.plan, note: snapshot.note ?? null }), now, snapshot.error]
   );
   return snapshot;
 }

@@ -1,5 +1,6 @@
 // M0 end-to-end: login → connection → key → routed chat (JSON + SSE) → usage rows.
 import { Database } from "bun:sqlite";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const BASE = process.env.BASE || "http://localhost:20128";
@@ -790,18 +791,26 @@ let codexChats = 0;
 
   const start = await json("/api/oauth/codex/start", { method: "POST", cookie });
   check("codex oauth start issues authorize url", start.status === 200 && typeof start.data?.url === "string", start.data);
+  check(
+    "codex oauth redirects to the CLI loopback callback",
+    start.data?.loopback === true &&
+      String(start.data?.redirectUri).startsWith("http://localhost:") &&
+      String(start.data?.redirectUri).endsWith("/auth/callback"),
+    start.data
+  );
   const authorize = await fetch(start.data.url, { redirect: "manual" });
   const redirectTo = authorize.headers.get("location") ?? "";
   check(
-    "mock authorize redirects to the app callback",
-    authorize.status === 302 && redirectTo.startsWith(`${new URL(BASE).origin}/api/oauth/codex/callback`),
+    "mock authorize redirects to the loopback callback",
+    authorize.status === 302 && redirectTo.startsWith(start.data.redirectUri),
     { status: authorize.status, redirectTo }
   );
-  const callback = await fetch(redirectTo, { redirect: "manual" });
+  const callback = await fetch(redirectTo);
+  const callbackText = await callback.text();
   check(
-    "codex callback completes",
-    callback.status === 302 && (callback.headers.get("location") ?? "").includes("oauth=ok"),
-    { status: callback.status, location: callback.headers.get("location") }
+    "codex loopback callback completes",
+    callback.status === 200 && callbackText.includes("Signed in"),
+    { status: callback.status, body: callbackText.slice(0, 200) }
   );
   const oauthStatusRes = await json(`/api/oauth/codex/status?state=${encodeURIComponent(start.data.state)}`, { cookie });
   check("codex oauth status ok", oauthStatusRes.data?.status === "ok", oauthStatusRes.data);
@@ -1070,13 +1079,24 @@ let codexChats = 0;
 {
   const start = await json("/api/oauth/antigravity/start", { method: "POST", cookie });
   check("antigravity oauth start", start.status === 200 && typeof start.data?.url === "string", start.data);
+  check(
+    "antigravity oauth redirects to a localhost callback",
+    start.data?.loopback === true && String(start.data?.redirectUri).startsWith("http://localhost:"),
+    start.data
+  );
   const authorize = await fetch(start.data.url, { redirect: "manual" });
   const redirectTo = authorize.headers.get("location") ?? "";
-  const callback = await fetch(redirectTo, { redirect: "manual" });
   check(
-    "antigravity callback completes",
-    callback.status === 302 && (callback.headers.get("location") ?? "").includes("oauth=ok"),
-    { status: callback.status, location: callback.headers.get("location") }
+    "mock authorize redirects to the antigravity loopback callback",
+    authorize.status === 302 && redirectTo.startsWith(start.data.redirectUri),
+    { status: authorize.status, redirectTo }
+  );
+  const callback = await fetch(redirectTo);
+  const callbackText = await callback.text();
+  check(
+    "antigravity loopback callback completes",
+    callback.status === 200 && callbackText.includes("Signed in"),
+    { status: callback.status, body: callbackText.slice(0, 200) }
   );
 
   const agConn = db
@@ -1351,6 +1371,79 @@ check("node created", node.status === 201, node.data);
     kiroRow
   );
 
+  const freePiQuotaImport = await json("/api/import/free-pi", { method: "POST", cookie });
+  const freePiQuotaId = freePiQuotaImport.data?.item?.id ?? "";
+  const [openRouterQuotaCreate, groqQuotaCreate] = await Promise.all(
+    ["openrouter", "groq"].map((provider) =>
+      json("/api/connections", {
+        method: "POST",
+        cookie,
+        body: JSON.stringify({ provider, apiKey: `${provider}-quota-key` }),
+      })
+    )
+  );
+  const quotaAccountIds = [freePiQuotaId, openRouterQuotaCreate.data?.item?.id ?? "", groqQuotaCreate.data?.item?.id ?? ""];
+  check(
+    "Free-Pi/OpenRouter/Groq quota test connections added",
+    freePiQuotaImport.status === 201 && openRouterQuotaCreate.status === 201 && groqQuotaCreate.status === 201,
+    [freePiQuotaImport, openRouterQuotaCreate, groqQuotaCreate]
+  );
+
+  const quotaRowsBefore = await json("/api/usage/quota", { cookie });
+  const freePiQuotaBefore = (quotaRowsBefore.data?.items ?? []).find((r: any) => r.id === quotaAccountIds[0]);
+  const openRouterQuotaBefore = (quotaRowsBefore.data?.items ?? []).find((r: any) => r.id === quotaAccountIds[1]);
+  const groqQuotaBefore = (quotaRowsBefore.data?.items ?? []).find((r: any) => r.id === quotaAccountIds[2]);
+  check(
+    "Free-Pi and OpenRouter quota APIs are supported and Groq explains its limitation",
+    freePiQuotaBefore?.quotaSupported === true &&
+      openRouterQuotaBefore?.quotaSupported === true &&
+      groqQuotaBefore?.quotaSupported === true &&
+      String(groqQuotaBefore?.quotaNote).toLowerCase().includes("rate-limit headers"),
+    { freePiQuotaBefore, openRouterQuotaBefore, groqQuotaBefore }
+  );
+
+  for (const id of quotaAccountIds.slice(0, 2)) {
+    const res = await json("/api/usage/quota/refresh", { method: "POST", cookie, body: JSON.stringify({ id }) });
+    check(`quota refresh returns account values for ${id}`, res.status === 200 && res.data?.synced === 1, res.data);
+  }
+  const quotaRowsAfter = await json("/api/usage/quota", { cookie });
+  const freePiQuota = (quotaRowsAfter.data?.items ?? []).find((r: any) => r.id === quotaAccountIds[0]);
+  const openRouterQuota = (quotaRowsAfter.data?.items ?? []).find((r: any) => r.id === quotaAccountIds[1]);
+  check(
+    "Free-Pi quota shows exact remaining daily credits and USD",
+    freePiQuota?.providerQuota?.windows?.some((w: any) => w.id === "daily_credits" && w.remaining === 3500 && w.limit === 4000 && w.unit === "credits") &&
+      freePiQuota?.providerQuota?.windows?.some((w: any) => w.id === "daily_usd" && w.remaining === 0.21 && w.limit === 0.3 && w.unit === "USD"),
+    freePiQuota?.providerQuota
+  );
+  check(
+    "OpenRouter quota shows exact remaining credits",
+    openRouterQuota?.providerQuota?.windows?.some((w: any) => w.id === "credits" && w.remaining === 14.5 && w.limit === 20 && w.unit === "USD"),
+    openRouterQuota?.providerQuota
+  );
+  const groqKey = await json("/api/keys", { method: "POST", cookie, body: JSON.stringify({ name: "E2E Groq quota" }) });
+  const groqChat = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${groqKey.data?.key}` },
+    body: JSON.stringify({ model: "groq/mock-groq", messages: [{ role: "user", content: "quota test" }] }),
+  });
+  const groqSynced = await json("/api/usage/quota/refresh", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ id: quotaAccountIds[2] }),
+  });
+  const groqQuotaAfter = await json("/api/usage/quota", { cookie });
+  const groqQuotaRow = (groqQuotaAfter.data?.items ?? []).find((r: any) => r.id === quotaAccountIds[2]);
+  const groqWindow = groqQuotaRow?.providerQuota?.windows?.find((w: any) => w.id === "requests");
+  check(
+    "Groq live model response headers expose exact remaining daily requests and TPM",
+    groqChat.status === 200 && groqSynced.data?.synced === 1 &&
+      groqWindow?.remaining === 14370 && groqWindow?.limit === 14400 && groqWindow?.unit === "requests" &&
+      groqQuotaRow?.providerQuota?.windows?.some((w: any) => w.id === "tokens" && w.remaining === 17997 && w.limit === 18000),
+    { groqChat: groqChat.status, groqSynced, groqQuota: groqQuotaRow?.providerQuota }
+  );
+  await json(`/api/keys/${groqKey.data?.item?.id}`, { method: "DELETE", cookie });
+  for (const id of quotaAccountIds) await json(`/api/connections/${id}`, { method: "DELETE", cookie });
+
   const refreshed = await json("/api/usage/quota/refresh", {
     method: "POST",
     cookie,
@@ -1378,6 +1471,57 @@ check("node created", node.status === 201, node.data);
     body: JSON.stringify({ id: "not-a-connection" }),
   });
   check("quota refresh 404s for an unknown connection", badRefresh.status === 404, badRefresh.status);
+}
+
+// ---------------------------------------------------------------- M4: qoder (PAT) chat + credits
+{
+  const created = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ provider: "qoder", apiKey: "qoder-pat-key" }),
+  });
+  const qoderId = created.data?.item?.id ?? "";
+  check(
+    "qoder connection added with its CLI gateway base",
+    created.status === 201 && String(created.data?.item?.baseUrl).endsWith("/qsvr/v1"),
+    created.data
+  );
+
+  const synced = await json(`/api/connections/${qoderId}/models`, { cookie });
+  check(
+    "qoder model sync reads the gateway model list",
+    synced.status === 200 && (synced.data?.items ?? []).some((m: any) => m.id === "qoder-max"),
+    synced.data
+  );
+
+  const qoderKey = await json("/api/keys", { method: "POST", cookie, body: JSON.stringify({ name: "E2E qoder" }) });
+  const chat = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${qoderKey.data?.key}` },
+    body: JSON.stringify({ model: "qoder/qoder-max", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "qoder chat is routed through the qoder gateway",
+    chat.status === 200 && chat.data?.choices?.[0]?.message?.content === "pong-qoder",
+    chat.data
+  );
+
+  const qoderRefresh = await json("/api/usage/quota/refresh", { method: "POST", cookie, body: JSON.stringify({ id: qoderId }) });
+  const qoderRows = await json("/api/usage/quota", { cookie });
+  const row = (qoderRows.data?.items ?? []).find((r: any) => r.id === qoderId);
+  const credits = row?.providerQuota?.windows?.find((w: any) => w.id === "credits");
+  check(
+    "qoder credits quota shows the exact remaining balance",
+    qoderRefresh.data?.synced === 1 &&
+      row?.quotaSupported === true &&
+      credits?.remaining === 1200 &&
+      credits?.limit === 1500 &&
+      credits?.used === 300 &&
+      credits?.unit === "credits",
+    row?.providerQuota
+  );
+  await json(`/api/keys/${qoderKey.data?.item?.id}`, { method: "DELETE", cookie });
+  await json(`/api/connections/${qoderId}`, { method: "DELETE", cookie });
 }
 
 // ---------------------------------------------------------------- M4: provider presets
@@ -1869,10 +2013,40 @@ check("node created", node.status === 201, node.data);
 
   const again = await json("/api/import/free-pi", { method: "POST", cookie });
   check(
-    "second free-pi import is a no-op",
-    again.status === 200 && again.data?.alreadyImported === true && again.data?.item?.id === importedId,
+    "second free-pi import keeps the connection and reports no token change",
+    again.status === 200 &&
+      again.data?.alreadyImported === true &&
+      again.data?.item?.id === importedId &&
+      again.data?.refreshed === false,
     again.data
   );
+
+  // The CLI rotates its token on sign-in; a later import must store the new one.
+  const credentialFile = resolve("./tests/fixtures/cli-home/.free-pi/agent/credentials.json");
+  const originalCredential = readFileSync(credentialFile, "utf8");
+  try {
+    writeFileSync(credentialFile, JSON.stringify({ token: "fixture-frepi-token-v2", issuer: "https://api.freepi.ai" }));
+    const rotated = await json("/api/import/free-pi", { method: "POST", cookie });
+    check(
+      "re-import replaces a rotated free-pi token",
+      rotated.status === 200 && rotated.data?.refreshed === true && rotated.data?.item?.id === importedId,
+      rotated.data
+    );
+    const rotatedRefresh = await json("/api/usage/quota/refresh", {
+      method: "POST",
+      cookie,
+      body: JSON.stringify({ id: importedId }),
+    });
+    const rotatedRows = await json("/api/usage/quota", { cookie });
+    const rotatedRow = (rotatedRows.data?.items ?? []).find((r: any) => r.id === importedId);
+    check(
+      "quota reads use the rotated free-pi token",
+      rotatedRefresh.data?.synced === 1 && rotatedRow?.providerQuota?.windows?.some((w: any) => w.id === "daily_credits"),
+      rotatedRow?.providerQuota
+    );
+  } finally {
+    writeFileSync(credentialFile, originalCredential);
+  }
 
   const rescan = await json("/api/import/scan", { cookie });
   const rescanItem = (rescan.data?.items ?? []).find((i: any) => i.id === "free-pi");
@@ -1887,9 +2061,15 @@ check("node created", node.status === 201, node.data);
 
   const tested = await json(`/api/connections/${importedId}/test`, { method: "POST", cookie });
   check(
-    "free-pi catalog probe lists models",
+    "free-pi connection uses its OpenAI inference endpoint and syncs models",
     tested.status === 200 && Array.isArray(tested.data?.models) && tested.data.models.includes("mock-frepi-1"),
     tested.data
+  );
+  const inferenceStats = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
+  check(
+    "free-pi inference model sync does not call account API host",
+    inferenceStats?.freePiInferencePath === "/inference/v1/models",
+    inferenceStats
   );
 
   const models = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${plaintextKey}` } });
@@ -1914,9 +2094,10 @@ check("node created", node.status === 201, node.data);
   );
   const frepiStats = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
   check(
-    "free-pi upstream received the unprefixed model",
-    frepiStats?.pathModels?.["/v1/chat/completions"] === "mock-frepi-1",
-    frepiStats?.pathModels
+    "free-pi upstream received the unprefixed model at the inference host",
+    frepiStats?.freePiInferenceChatPath === "/inference/v1/chat/completions" &&
+      frepiStats?.freePiInferenceModel === "mock-frepi-1",
+    frepiStats
   );
 
   const frepiStream = await fetch(`${BASE}/v1/chat/completions`, {

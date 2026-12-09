@@ -10,7 +10,7 @@ type Pending = { status: "pending" | "ok" | "error"; message?: string; connectio
 
 const pending = new Map<string, Pending>();
 const refreshing = new Map<string, Promise<string>>();
-const listeners = new Map<string, { stop: () => void }>();
+const listeners = new Map<string, { port: number; stop: () => void }>();
 
 // PKCE verifier per pending device sign-in, keyed by the code the UI polls
 // with (device_code, or user_code for providers that send none — MiniMax).
@@ -179,9 +179,11 @@ export async function startCodeFlow(providerId: string, publicOrigin: string) {
   const state = rand(24);
 
   let redirectUri: string;
-  if (oauth.fixedCallbackPort) {
-    redirectUri = `http://localhost:${oauth.fixedCallbackPort}/callback`;
-    startLoopbackListener(def, oauth.fixedCallbackPort);
+  let loopbackPort: number | undefined;
+  if (oauth.loopbackCallback) {
+    const listener = startLoopbackListener(def, oauth.loopbackCallback.port, oauth.loopbackCallback.path);
+    loopbackPort = listener.port;
+    redirectUri = `http://localhost:${listener.port}${oauth.loopbackCallback.path}`;
   } else {
     redirectUri = `${publicOrigin.replace(/\/+$/, "")}/api/oauth/${providerId}/callback`;
   }
@@ -203,7 +205,7 @@ export async function startCodeFlow(providerId: string, publicOrigin: string) {
     code_challenge_method: "S256",
     ...(oauth.extraAuthParams ?? {}),
   });
-  return { flow: "code" as const, state, url: `${oauth.authorizeUrl}?${params.toString()}`, redirectUri };
+  return { flow: "code" as const, state, url: `${oauth.authorizeUrl}?${params.toString()}`, redirectUri, loopbackPort };
 }
 
 /** Device-code expiry arrives as a duration or an absolute ms timestamp (MiniMax). */
@@ -323,15 +325,16 @@ export async function handleCallback(providerId: string, code: string, state: st
   return connectionId;
 }
 
-function startLoopbackListener(def: ProviderDef, port: number) {
-  if (listeners.has(def.id)) return;
+function startLoopbackListener(def: ProviderDef, requestedPort: number, path: string) {
+  const existing = listeners.get(def.id);
+  if (existing) return existing;
   try {
     const server = Bun.serve({
-      port,
+      port: requestedPort,
       hostname: "127.0.0.1",
       fetch: async (req) => {
         const url = new URL(req.url);
-        if (url.pathname !== "/callback") return new Response("not found", { status: 404 });
+        if (url.pathname !== path) return new Response("not found", { status: 404 });
         const code = url.searchParams.get("code");
         const state = url.searchParams.get("state");
         const err = url.searchParams.get("error");
@@ -351,13 +354,17 @@ function startLoopbackListener(def: ProviderDef, port: number) {
         }
       },
     });
-    listeners.set(def.id, { stop: () => server.stop(true) });
+    const listener = { port: server.port ?? requestedPort, stop: () => server.stop(true) };
+    listeners.set(def.id, listener);
     setTimeout(() => {
       listeners.get(def.id)?.stop();
       listeners.delete(def.id);
     }, 15 * 60_000);
+    return listener;
   } catch (e) {
-    throw new Error(`Could not listen on port ${port} for the OAuth callback: ${e instanceof Error ? e.message : e}`);
+    throw new Error(
+      `Could not listen on port ${requestedPort} for the OAuth callback: ${e instanceof Error ? e.message : e}`
+    );
   }
 }
 

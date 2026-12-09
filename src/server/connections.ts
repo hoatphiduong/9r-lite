@@ -188,24 +188,6 @@ async function probe(row: ConnRow): Promise<ProbeResult> {
   if (!isExecutable(def)) return { ok: false, status: 0, message: "This provider's request format is not wired yet (preview)." };
   const base = baseUrl || def.baseUrl.replace(/\/+$/, "");
 
-  // Free-Pi publishes its catalog at the origin, next to (not under) /v1.
-  if (def.id === "free-pi") {
-    const key = data.apiKeyEnc ? decryptSecret(data.apiKeyEnc) : "";
-    if (!key) return { ok: false, status: 0, message: "Connection has no token; import it again." };
-    const origin = base.replace(/\/v1$/, "");
-    try {
-      const { res, json, text } = await fetchJson(`${origin}/client-version`, {
-        accept: "application/json",
-        ...(def.headers ?? {}),
-        authorization: `Bearer ${key}`,
-      });
-      if (!res.ok) return { ok: false, status: res.status, message: (json?.error?.message ?? text).slice(0, 200) || `HTTP ${res.status}` };
-      return { ok: true, status: res.status, models: parseModelList(json) };
-    } catch (e) {
-      return { ok: false, status: 0, message: e instanceof Error ? e.message : "Network error." };
-    }
-  }
-
   let authHeaders: Record<string, string> = {};
   try {
     if (row.auth_type === "oauth") {
@@ -224,12 +206,14 @@ async function probe(row: ConnRow): Promise<ProbeResult> {
 
   try {
     if (def.modelsUrl) {
-      const { res, json, text } = await fetchJson(def.modelsUrl, headers);
+      const modelsUrl = row.provider === "free-pi" ? `${base}/models` : def.modelsUrl;
+      const { res, json, text } = await fetchJson(modelsUrl, headers);
       if (!res.ok) return { ok: false, status: res.status, message: (json?.error?.message ?? text).slice(0, 200) || `HTTP ${res.status}` };
       return { ok: true, status: res.status, models: parseModelList(json) };
     }
     if (def.format === "openai") {
-      const { res, json, text } = await fetchJson(`${base}/models`, headers);
+      const modelUrl = def.modelsUrl ?? `${base}/models`;
+      const { res, json, text } = await fetchJson(modelUrl, headers);
       if (!res.ok) return { ok: false, status: res.status, message: (json?.error?.message ?? text).slice(0, 200) || `HTTP ${res.status}` };
       const models = (json?.data ?? []).map((m: any) => String(m.id)).filter(Boolean);
       return { ok: true, status: res.status, models };

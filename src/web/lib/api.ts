@@ -143,7 +143,15 @@ export type ProviderItem = {
   riskNote: string | null;
   executable: boolean;
   connected: number;
-  oauth: { kind: "code" | "device"; available: boolean; reason: string | null } | null;
+  oauth:
+    | {
+        kind: "code" | "device";
+        available: boolean;
+        reason: string | null;
+        loopback?: boolean;
+        loopbackPort?: number | null;
+      }
+    | null;
   models: { id: string; label: string }[];
 };
 
@@ -178,7 +186,7 @@ export type NodeItem = {
 };
 
 export type OAuthStart =
-  | { flow: "code"; state: string; url: string; redirectUri: string }
+  | { flow: "code"; state: string; url: string; redirectUri: string; loopback?: boolean; loopbackPort?: number }
   | { flow: "device"; deviceCode: string; userCode: string; verificationUri: string; interval: number; expiresIn: number };
 
 // ---------------------------------------------------------------- routing
@@ -295,11 +303,21 @@ export type RequestDetail = {
   };
 };
 
-export type QuotaWindow = { id: string; label: string; usedPercent: number; resetsAt: number | null };
+export type QuotaWindow = {
+  id: string;
+  label: string;
+  usedPercent: number;
+  resetsAt: number | null;
+  used?: number;
+  limit?: number;
+  remaining?: number;
+  unit?: string;
+};
 
 export type ProviderQuota = {
   windows: QuotaWindow[];
   plan: string | null;
+  note?: string | null;
   fetchedAt: number;
   error: string | null;
 };
@@ -316,6 +334,7 @@ export type QuotaItem = {
   lastError: string | null;
   cooldownUntil: number | null;
   quotaSupported: boolean;
+  quotaNote?: string | null;
   providerQuota: ProviderQuota | null;
   checkin: CheckinState | null;
   requestsToday: number;

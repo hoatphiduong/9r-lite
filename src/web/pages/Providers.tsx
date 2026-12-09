@@ -601,7 +601,11 @@ export default function Providers() {
                       {p.oauth!.kind === "device"
                         ? "Device code sign-in"
                         : "Browser sign-in with PKCE"}
-                      {p.oauth!.kind === "code" && p.id === "claude" ? " · loopback port 54545" : ""}
+                      {p.oauth!.kind === "code" && p.oauth!.loopback
+                        ? p.oauth!.loopbackPort
+                          ? ` · loopback port ${p.oauth!.loopbackPort}; sign in on the server PC`
+                          : " · localhost callback; sign in on the server PC"
+                        : ""}
                     </p>
                   </div>
                   <Button
@@ -1210,7 +1214,9 @@ function OAuthModal({
       {status === "waiting" && start && start.flow === "code" && (
         <div className="space-y-3">
           <p className="text-sm text-text-muted">
-            Open the provider's sign-in page, approve access, and this window will update by itself.
+            {start.loopback
+              ? "Sign in using a browser on the server PC itself. The provider will redirect to localhost on that PC. A browser on another device will send the callback to that other device instead."
+              : "Open the provider's sign-in page, approve access, and this window will update by itself."}
           </p>
           <a
             href={start.url}

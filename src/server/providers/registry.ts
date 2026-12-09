@@ -16,8 +16,9 @@ export type OAuthDef = {
   scopes: string[];
   extraAuthParams?: Record<string, string>;
   tokenEncoding?: "form" | "json";
-  // Providers that only accept their CLI's loopback redirect (Claude Code: 54545).
-  fixedCallbackPort?: number;
+  // Providers that only accept a loopback redirect. A zero port asks the OS
+  // for an available port, allowing the callback listener to coexist locally.
+  loopbackCallback?: { port: number; path: string };
   // GitHub-style: exchange the OAuth token for a Copilot token before use.
   copilotTokenUrl?: string;
   // Device-flow variants. "minimax": PKCE S256 on the device request, an
@@ -54,13 +55,29 @@ const CLAUDE_BETA =
 const RISK =
   "Subscription OAuth may violate the provider's terms; connect only accounts you own and accept the risk.";
 
-// Free-Pi: the CLI keeps one shared token in ~/.free-pi/agent/credentials.json.
-// Requests carry that token plus the CLI's client identity headers. The origin
-// is overridable for mirrors and local mocks; a trailing /v1 is tolerated.
+// Free-Pi account/catalog calls and inference calls use different origins:
+// api.freepi.ai answers /me and /client-version, while the OpenAI-compatible
+// inference API lives on inference.freepi.ai under /v1.
 export const FREEPI_ORIGIN = (process.env.FREEPI_BASE_URL || "https://api.freepi.ai")
   .replace(/\/+$/, "")
   .replace(/\/v1$/, "");
+// A mirror set through FREEPI_BASE_URL serves both halves, so it is reused when
+// no explicit inference URL is configured.
+export const FREEPI_INFERENCE_BASE_URL = (
+  process.env.FREEPI_INFERENCE_BASE_URL ||
+  (process.env.FREEPI_BASE_URL ? `${FREEPI_ORIGIN}/v1` : "https://inference.freepi.ai/v1")
+)
+  .replace(/\/+$/, "")
+  .replace(/\/v1$/, "") + "/v1";
 const FREEPI_SESSION_ID = crypto.randomUUID();
+
+// Qoder's CLI gateway requires a region header on every call.
+export const QODER_ORIGIN = (process.env.QODER_BASE_URL || "https://api.qoder.sh")
+  .replace(/\/+$/, "")
+  .replace(/\/qsvr$/, "");
+export const QODER_HEADERS: Record<string, string> = {
+  "x-qoder-region": process.env.QODER_REGION || "2",
+};
 
 export const PROVIDERS: ProviderDef[] = [
   {
@@ -92,7 +109,7 @@ export const PROVIDERS: ProviderDef[] = [
       authorizeUrl: "https://claude.ai/oauth/authorize",
       tokenUrl: "https://api.anthropic.com/v1/oauth/token",
       tokenEncoding: "json",
-      fixedCallbackPort: 54545,
+      loopbackCallback: { port: 54545, path: "/callback" },
       scopes: ["org:create_api_key", "user:profile", "user:inference"],
     },
     website: "https://claude.ai",
@@ -205,7 +222,7 @@ export const PROVIDERS: ProviderDef[] = [
   },
   {
     id: "codex",
-    label: "OpenAI Codex",
+    label: "OpenAI Codex / ChatGPT",
     auth: ["oauth"],
     format: "codex",
     baseUrl: "https://chatgpt.com/backend-api/codex",
@@ -227,6 +244,8 @@ export const PROVIDERS: ProviderDef[] = [
         codex_cli_simplified_flow: "true",
         originator: "codex_cli_rs",
       },
+      // OpenAI rejects any redirect other than the Codex CLI's loopback URL.
+      loopbackCallback: { port: 1455, path: "/auth/callback" },
     },
     website: "https://chatgpt.com/codex",
     riskNote: RISK,
@@ -282,6 +301,9 @@ export const PROVIDERS: ProviderDef[] = [
         "https://www.googleapis.com/auth/userinfo.profile",
       ],
       extraAuthParams: { access_type: "offline", prompt: "consent" },
+      // Google only accepts localhost callback URIs for this OAuth client. A
+      // zero port binds a free one, so several sign-ins can run side by side.
+      loopbackCallback: { port: 0, path: "/callback" },
     },
     website: "https://antigravity.google",
     riskNote: RISK,
@@ -322,13 +344,16 @@ export const PROVIDERS: ProviderDef[] = [
     riskNote: RISK,
   },
   {
-    // The catalog is server-defined (GET /client-version) and syncs through the
-    // connection test; the chat base is the CLI's own OpenAI endpoint.
+    // Free-Pi's CLI account/catalog APIs use api.freepi.ai, but model lists and
+    // chat are served from the separate OpenAI-compatible inference host.
     id: "free-pi",
     label: "Free-Pi",
     auth: ["apikey"],
     format: "openai",
-    baseUrl: `${FREEPI_ORIGIN}/v1`,
+    baseUrl: FREEPI_INFERENCE_BASE_URL,
+    // Requests and model lists go to the inference API; token validation and
+    // catalog metadata continue to use FREEPI_ORIGIN.
+    modelsUrl: `${FREEPI_INFERENCE_BASE_URL}/models`,
     headers: {
       "x-client-version": process.env.FREEPI_CLIENT_VERSION || "0.6.33",
       "x-session-id": FREEPI_SESSION_ID,
@@ -439,6 +464,20 @@ export const PROVIDERS: ProviderDef[] = [
     models: [],
     envVar: "GROQ_API_KEY",
     website: "https://groq.com",
+  },
+  {
+    // Qoder CLI talks to its gateway at /qsvr with a personal access token
+    // (QODER_PAT) and the region header; credits come from the account API.
+    id: "qoder",
+    label: "Qoder",
+    auth: ["apikey"],
+    format: "openai",
+    baseUrl: `${QODER_ORIGIN}/qsvr/v1`,
+    headers: QODER_HEADERS,
+    models: [],
+    envVar: "QODER_PAT",
+    website: "https://qoder.com",
+    riskNote: "Qoder's gateway takes a Qoder personal access token; use an account you own.",
   },
   {
     id: "xai",
@@ -573,6 +612,7 @@ export function getProvider(id: string): ProviderDef | undefined {
 //   OAUTH_<ID>_AUTHORIZE_URL        overrides for authorize/token/device endpoints
 //   OAUTH_<ID>_TOKEN_URL
 //   OAUTH_<ID>_DEVICE_URL
+//   OAUTH_<ID>_LOOPBACK_PORT        move a loopback callback off its default port
 for (const p of PROVIDERS) {
   const key = p.id.toUpperCase();
   const base = process.env[`PROVIDER_${key}_BASE_URL`];
@@ -587,6 +627,10 @@ for (const p of PROVIDERS) {
   oauth.tokenUrl = process.env[`OAUTH_${key}_TOKEN_URL`] || oauth.tokenUrl;
   const deviceUrl = process.env[`OAUTH_${key}_DEVICE_URL`];
   if (deviceUrl) oauth.deviceCodeUrl = deviceUrl;
+  const loopbackPort = Number(process.env[`OAUTH_${key}_LOOPBACK_PORT`]);
+  if (oauth.loopbackCallback && Number.isInteger(loopbackPort) && loopbackPort >= 0) {
+    oauth.loopbackCallback.port = loopbackPort;
+  }
 }
 
 /** Providers we can execute end to end (format wired through the gateway). */

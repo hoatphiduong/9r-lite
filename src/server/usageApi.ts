@@ -3,7 +3,7 @@
 import { Hono } from "hono";
 import { db } from "./db";
 import { requireSession } from "./auth";
-import { quotaSupported, storedQuota, syncQuotas } from "./quota";
+import { providerQuotaNote, quotaSupported, storedQuota, syncQuotas } from "./quota";
 import { checkinConnection, minimaxProvider, storedCheckin } from "./minimaxCode";
 import { getProvider } from "./providers/registry";
 import type { ConnRow } from "./router";
@@ -263,6 +263,7 @@ usageRoutes.get("/quota", (c) => {
         lastError: row.last_error,
         cooldownUntil: row.rate_limited_until,
         quotaSupported: quotaSupported(row.provider, row.auth_type),
+        quotaNote: providerQuotaNote(row.provider),
         providerQuota: storedQuota(row.id),
         checkin: minimaxProvider(row.provider) ? storedCheckin(row.id) : null,
         requestsToday: s?.requests ?? 0,

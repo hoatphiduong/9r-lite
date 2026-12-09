@@ -9,8 +9,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { db } from "./db";
 import { requireSession } from "./auth";
-import { encryptSecret } from "./crypto";
-import { FREEPI_ORIGIN } from "./providers/registry";
+import { decryptSecret, encryptSecret } from "./crypto";
+import { FREEPI_INFERENCE_BASE_URL, FREEPI_ORIGIN } from "./providers/registry";
 
 type ParsedLogin = {
   accessToken: string;
@@ -180,9 +180,55 @@ export type ImportOutcome =
   | {
       ok: true;
       alreadyImported: boolean;
+      refreshed?: boolean;
       item: { id: string; provider: string; name: string; authType: "oauth" | "apikey" };
     }
   | { ok: false; status: number; code: string; message: string };
+
+// Re-read the CLI store and replace the stored credential when it changed.
+async function refreshImportedToken(
+  def: CliDef,
+  row: { id: string; auth_type: string; data: string }
+): Promise<boolean> {
+  const path = def.file(importRoot());
+  if (!existsSync(path)) return false;
+  let parsed: ParsedLogin | null = null;
+  try {
+    parsed = def.parse(JSON.parse(readFileSync(path, "utf8")));
+  } catch {
+    return false;
+  }
+  if (!parsed) return false;
+  let data: Record<string, any>;
+  try {
+    data = JSON.parse(row.data ?? "{}");
+  } catch {
+    return false;
+  }
+  const stored = data.apiKeyEnc ? decryptSecret(data.apiKeyEnc) : data.accessEnc ? decryptSecret(data.accessEnc) : "";
+  if (stored === parsed.accessToken) return false;
+  if (def.id === "free-pi") {
+    const rejected = await validateFreePiToken(parsed.accessToken);
+    if (rejected) return false;
+  }
+  const next =
+    row.auth_type === "apikey"
+      ? { ...data, apiKeyEnc: encryptSecret(parsed.accessToken) }
+      : {
+          ...data,
+          accessEnc: encryptSecret(parsed.accessToken),
+          refreshEnc: parsed.refreshToken ? encryptSecret(parsed.refreshToken) : data.refreshEnc,
+          expiresAt: parsed.expiresAt,
+        };
+  db.run("UPDATE provider_connections SET data = ?, last_error = NULL, updated_at = ? WHERE id = ?", [
+    JSON.stringify(next),
+    Date.now(),
+    row.id,
+  ]);
+  // The next quota read must use the new token, not the cached error.
+  db.run("DELETE FROM quota_state WHERE connection_id = ?", [row.id]);
+  return true;
+}
 
 // One authenticated call to /me proves the token is live before we store it.
 // The message is user-facing and never echoes the token.
@@ -213,21 +259,24 @@ export async function importCliLogin(id: string): Promise<ImportOutcome> {
     .all() as { id: string; provider: string; name: string | null; auth_type: string; data: string }[];
   for (const row of existing) {
     try {
-      if (JSON.parse(row.data ?? "{}").importedFrom === def.id) {
-        return {
-          ok: true,
-          alreadyImported: true,
-          item: {
-            id: row.id,
-            provider: row.provider,
-            name: row.name ?? def.label,
-            authType: row.auth_type === "apikey" ? "apikey" : "oauth",
-          },
-        };
-      }
+      if (JSON.parse(row.data ?? "{}").importedFrom !== def.id) continue;
     } catch {
-      /* ignore */
+      continue;
     }
+    // The CLI may have rotated its token since the import (Free-Pi replaces it on
+    // every sign-in), so a second import stores the token that is on disk now.
+    const refreshed = await refreshImportedToken(def, row);
+    return {
+      ok: true,
+      alreadyImported: true,
+      ...(refreshed ? { refreshed: true } : {}),
+      item: {
+        id: row.id,
+        provider: row.provider,
+        name: row.name ?? def.label,
+        authType: row.auth_type === "apikey" ? "apikey" : "oauth",
+      },
+    };
   }
 
   const path = def.file(importRoot());
@@ -257,6 +306,7 @@ export async function importCliLogin(id: string): Promise<ImportOutcome> {
           kind: "apikey",
           apiKeyEnc: encryptSecret(parsed.accessToken),
           importedFrom: def.id,
+          ...(def.id === "free-pi" ? { baseUrl: FREEPI_INFERENCE_BASE_URL } : {}),
         }
       : {
           kind: "oauth",
@@ -285,5 +335,8 @@ importRoutes.post("/:id", async (c) => {
   if (!outcome.ok) {
     return c.json({ error: outcome.code, message: outcome.message }, outcome.status as any);
   }
-  return c.json({ item: outcome.item, alreadyImported: outcome.alreadyImported }, outcome.alreadyImported ? 200 : 201);
+  return c.json(
+    { item: outcome.item, alreadyImported: outcome.alreadyImported, refreshed: outcome.refreshed === true },
+    outcome.alreadyImported ? 200 : 201
+  );
 });
