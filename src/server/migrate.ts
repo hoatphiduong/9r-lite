@@ -506,6 +506,21 @@ const MIGRATIONS: Migration[] = [
     sql: "",
     run: repricingUsageHistory,
   },
+  {
+    // Result of a spent OAuth state, so a pasted callback URL or a status poll
+    // still gets the real outcome after the server restarts. Ephemeral: not
+    // part of backups.
+    key: "014-oauth-outcomes",
+    sql: `
+      CREATE TABLE oauth_outcomes (
+        state         TEXT PRIMARY KEY,
+        provider      TEXT NOT NULL,
+        connection_id TEXT,
+        error         TEXT,
+        at            INTEGER NOT NULL
+      );
+    `,
+  },
 ];
 
 export function runMigrations(db: Database) {

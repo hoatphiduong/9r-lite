@@ -6,11 +6,17 @@ import { getProvider, type OAuthDef, type ProviderDef } from "./providers/regist
 import { decryptSecret, encryptSecret } from "./crypto";
 import type { ConnRow } from "./router";
 
-type Pending = { status: "pending" | "ok" | "error"; provider?: string; message?: string; connectionId?: string; updated: number };
+type Pending = { status: "pending" | "ok" | "error" | "expired"; message?: string; connectionId?: string };
 
-const pending = new Map<string, Pending>();
+// Code-flow state lives in SQLite (oauth_states, then oauth_outcomes once
+// spent) so a restart between "Open sign-in page" and the callback does not
+// turn a valid sign-in into an "expired link".
+const STATE_TTL = 10 * 60_000;
+const OUTCOME_TTL = 30 * 60_000;
+const LISTENER_TTL = 15 * 60_000;
+
 const refreshing = new Map<string, Promise<string>>();
-const listeners = new Map<string, { port: number; stop: () => void }>();
+const listeners = new Map<string, { port: number; stop: () => void; timer?: ReturnType<typeof setTimeout> }>();
 const completing = new Map<string, Promise<string>>();
 
 // PKCE verifier per pending device sign-in, keyed by the code the UI polls
@@ -192,9 +198,8 @@ export async function startCodeFlow(providerId: string, publicOrigin: string) {
   const { verifier, challenge } = await pkce();
   db.run(
     "INSERT INTO oauth_states (state, provider, code_verifier, redirect_to, expires_at) VALUES (?, ?, ?, ?, ?)",
-    [state, providerId, verifier, redirectUri, Date.now() + 10 * 60_000]
+    [state, providerId, verifier, redirectUri, Date.now() + STATE_TTL]
   );
-  pending.set(state, { status: "pending", provider: providerId, updated: Date.now() });
 
   const params = new URLSearchParams({
     response_type: "code",
@@ -306,27 +311,89 @@ export async function pollDeviceFlow(providerId: string, deviceCode: string) {
   return { status: "error" as const, message: json.error_description || error || `Poll failed (${res.status})` };
 }
 
-export function oauthStatus(state: string): Pending | null {
-  return pending.get(state) ?? null;
+type StateRow = { provider: string; code_verifier: string | null; redirect_to: string | null; expires_at: number };
+type OutcomeRow = { provider: string; connection_id: string | null; error: string | null };
+
+const MSG_EXPIRED = "This sign-in link expired (links last 10 minutes). Click Start again and finish the new sign-in.";
+const MSG_UNKNOWN =
+  "This callback URL does not belong to the current sign-in. It comes from an older attempt, another sign-in " +
+  "window, or a different 9r server (for example a local test instance). Click Start again on this dashboard " +
+  "and paste the URL from the new sign-in.";
+const MSG_INTERRUPTED = "The server restarted while finishing this sign-in. Click Start again.";
+
+function stateRow(state: string): StateRow | null {
+  return db
+    .query("SELECT provider, code_verifier, redirect_to, expires_at FROM oauth_states WHERE state = ?")
+    .get(state) as StateRow | null;
+}
+
+function outcomeRow(state: string): OutcomeRow | null {
+  return db.query("SELECT provider, connection_id, error FROM oauth_outcomes WHERE state = ?").get(state) as OutcomeRow | null;
+}
+
+/** Spend a live state: move it to oauth_outcomes in one step. False if it was already spent. */
+function claimState(state: string, providerId: string): boolean {
+  return db.transaction(() => {
+    const res = db.run("DELETE FROM oauth_states WHERE state = ? AND provider = ?", [state, providerId]);
+    if (res.changes !== 1) return false;
+    db.run("INSERT OR IGNORE INTO oauth_outcomes (state, provider, at) VALUES (?, ?, ?)", [state, providerId, Date.now()]);
+    return true;
+  })();
+}
+
+function recordOutcome(state: string, result: { connectionId?: string; error?: string }) {
+  db.run("UPDATE oauth_outcomes SET connection_id = ?, error = ?, at = ? WHERE state = ?", [
+    result.connectionId ?? null,
+    result.error ?? null,
+    Date.now(),
+    state,
+  ]);
+}
+
+/** Mark a live state failed before any code exchange (denied consent, bad redirect). */
+export function failState(providerId: string, state: string, message: string) {
+  if (claimState(state, providerId)) recordOutcome(state, { error: message });
+}
+
+export function oauthStatus(state: string): Pending {
+  if (completing.has(state)) return { status: "pending" };
+  const outcome = outcomeRow(state);
+  if (outcome) {
+    if (outcome.connection_id) return { status: "ok", connectionId: outcome.connection_id };
+    return { status: "error", message: outcome.error ?? MSG_INTERRUPTED };
+  }
+  const row = stateRow(state);
+  if (!row) return { status: "expired", message: MSG_UNKNOWN };
+  if (row.expires_at < Date.now()) return { status: "expired", message: MSG_EXPIRED };
+  return { status: "pending" };
 }
 
 export async function handleCallback(providerId: string, code: string, state: string) {
   // The loopback listener and a pasted URL can carry the same callback. Share
-  // one exchange, and replay its result instead of reporting a spent state as
-  // expired.
-  const done = pending.get(state);
-  if (done?.provider === providerId && done.status === "ok" && done.connectionId) return done.connectionId;
-  if (done?.provider === providerId && done.status === "error") throw new Error(done.message ?? "Sign-in failed.");
+  // one exchange, and replay its stored result instead of reporting a spent
+  // state as expired, also across a server restart.
   const inFlight = completing.get(state);
   if (inFlight) return inFlight;
+  const replay = () => {
+    const outcome = outcomeRow(state);
+    if (!outcome) return null;
+    if (outcome.provider !== providerId) throw new Error(MSG_UNKNOWN);
+    if (outcome.connection_id) return outcome.connection_id;
+    throw new Error(outcome.error ?? MSG_INTERRUPTED);
+  };
+  const replayed = replay();
+  if (replayed) return replayed;
 
-  const row = db
-    .query("SELECT provider, code_verifier, redirect_to, expires_at FROM oauth_states WHERE state = ?")
-    .get(state) as { provider: string; code_verifier: string | null; redirect_to: string | null; expires_at: number } | null;
-  if (!row || row.provider !== providerId || row.expires_at < Date.now()) {
-    throw new Error("This sign-in link expired. Start again from Providers.");
+  const row = stateRow(state);
+  if (!row || row.provider !== providerId) throw new Error(MSG_UNKNOWN);
+  if (row.expires_at < Date.now()) throw new Error(MSG_EXPIRED);
+  if (!claimState(state, providerId)) {
+    const raced = completing.get(state);
+    if (raced) return raced;
+    const again = replay();
+    if (again) return again;
+    throw new Error(MSG_UNKNOWN);
   }
-  db.run("DELETE FROM oauth_states WHERE state = ?", [state]);
   const def = getProvider(providerId);
   if (!def?.oauth) throw new Error("Unknown OAuth provider.");
   const oauth = def.oauth;
@@ -334,11 +401,10 @@ export async function handleCallback(providerId: string, code: string, state: st
     try {
       const tokens = await exchangeCode(oauth, code, row.code_verifier ?? "", row.redirect_to ?? "");
       const connectionId = await completeTokens(providerId, tokens);
-      pending.set(state, { status: "ok", provider: providerId, connectionId, updated: Date.now() });
+      recordOutcome(state, { connectionId });
       return connectionId;
     } catch (e) {
-      const message = String(e instanceof Error ? e.message : e);
-      pending.set(state, { status: "error", provider: providerId, message, updated: Date.now() });
+      recordOutcome(state, { error: String(e instanceof Error ? e.message : e) });
       throw e;
     }
   })();
@@ -350,9 +416,24 @@ export async function handleCallback(providerId: string, code: string, state: st
   }
 }
 
+const escapeHtml = (s: string) =>
+  s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
+
+/** Keep a listener up for LISTENER_TTL after its latest sign-in started. */
+function armListener(providerId: string, listener: { stop: () => void; timer?: ReturnType<typeof setTimeout> }) {
+  if (listener.timer) clearTimeout(listener.timer);
+  listener.timer = setTimeout(() => {
+    listener.stop();
+    if (listeners.get(providerId) === listener) listeners.delete(providerId);
+  }, LISTENER_TTL);
+}
+
 function startLoopbackListener(def: ProviderDef, requestedPort: number, path: string) {
   const existing = listeners.get(def.id);
-  if (existing) return existing;
+  if (existing) {
+    armListener(def.id, existing);
+    return existing;
+  }
   try {
     const server = Bun.serve({
       port: requestedPort,
@@ -364,27 +445,33 @@ function startLoopbackListener(def: ProviderDef, requestedPort: number, path: st
         const state = url.searchParams.get("state");
         const err = url.searchParams.get("error");
         try {
-          if (err) throw new Error(url.searchParams.get("error_description") || err);
+          if (err) {
+            const message = url.searchParams.get("error_description") || err;
+            if (state) failState(def.id, state, message);
+            throw new Error(message);
+          }
           if (!code || !state) throw new Error("Missing code or state.");
           await handleCallback(def.id, code, state);
           return new Response("<h2>Signed in.</h2><p>You can close this window and return to the dashboard.</p>", {
             headers: { "content-type": "text/html; charset=utf-8" },
           });
         } catch (e) {
-          if (state) pending.set(state, { status: "error", provider: def.id, message: String(e instanceof Error ? e.message : e), updated: Date.now() });
-          return new Response(`<h2>Sign-in failed</h2><p>${e instanceof Error ? e.message : e}</p>`, {
+          // handleCallback already stored the outcome for a real attempt; a
+          // stale or foreign URL must not overwrite another sign-in's result.
+          const message = String(e instanceof Error ? e.message : e);
+          return new Response(`<h2>Sign-in failed</h2><p>${escapeHtml(message)}</p>`, {
             status: 400,
             headers: { "content-type": "text/html; charset=utf-8" },
           });
         }
       },
     });
-    const listener = { port: server.port ?? requestedPort, stop: () => server.stop(true) };
+    const listener: { port: number; stop: () => void; timer?: ReturnType<typeof setTimeout> } = {
+      port: server.port ?? requestedPort,
+      stop: () => server.stop(true),
+    };
     listeners.set(def.id, listener);
-    setTimeout(() => {
-      listeners.get(def.id)?.stop();
-      listeners.delete(def.id);
-    }, 15 * 60_000);
+    armListener(def.id, listener);
     return listener;
   } catch (e) {
     throw new Error(
@@ -502,10 +589,31 @@ export async function refreshSweep(): Promise<void> {
 
 export function cleanupOAuthStates() {
   db.run("DELETE FROM oauth_states WHERE expires_at < ?", [Date.now()]);
-  for (const [state, item] of pending) {
-    if (Date.now() - item.updated > 15 * 60_000) pending.delete(state);
-  }
+  db.run("DELETE FROM oauth_outcomes WHERE at < ?", [Date.now() - OUTCOME_TTL]);
   for (const [key, item] of devicePkce) {
     if (Date.now() - item.updated > 15 * 60_000) devicePkce.delete(key);
+  }
+}
+
+/**
+ * Reopen the loopback ports of sign-ins still in flight from before a restart,
+ * so the provider's redirect to localhost still lands here.
+ */
+export function restoreLoopbackListeners() {
+  const rows = db
+    .query("SELECT provider, redirect_to FROM oauth_states WHERE expires_at > ?")
+    .all(Date.now()) as { provider: string; redirect_to: string | null }[];
+  for (const row of rows) {
+    const def = getProvider(row.provider);
+    const loopback = def?.oauth?.loopbackCallback;
+    if (!def || !loopback || !row.redirect_to || listeners.has(def.id)) continue;
+    try {
+      const url = new URL(row.redirect_to);
+      const port = Number(url.port);
+      if (url.hostname !== "localhost" || !port || url.pathname !== loopback.path) continue;
+      startLoopbackListener(def, port, loopback.path);
+    } catch (e) {
+      console.warn(`[9r-lite] could not reopen the ${def.id} OAuth callback port: ${e instanceof Error ? e.message : e}`);
+    }
   }
 }

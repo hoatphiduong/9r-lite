@@ -1307,6 +1307,7 @@ function OAuthModal({
   const [message, setMessage] = useState<string | null>(null);
   const [callbackUrl, setCallbackUrl] = useState("");
   const [completing, setCompleting] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const stopPolling = () => {
@@ -1322,6 +1323,7 @@ function OAuthModal({
     setStart(null);
     setStatus("starting");
     setMessage(null);
+    setCallbackUrl("");
 
     (async () => {
       try {
@@ -1339,7 +1341,7 @@ function OAuthModal({
                 stopPolling();
                 setStatus("ok");
                 onDone();
-              } else if (res.status === "error") {
+              } else if (res.status === "error" || res.status === "expired") {
                 stopPolling();
                 setStatus("error");
                 setMessage(res.message ?? "Sign-in failed.");
@@ -1361,7 +1363,7 @@ function OAuthModal({
       stopPolling();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [provider?.id]);
+  }, [provider?.id, attempt]);
 
   const completeWithCallback = async () => {
     if (!provider || !callbackUrl.trim() || completing) return;
@@ -1412,7 +1414,14 @@ function OAuthModal({
         </div>
       )}
 
-      {status === "error" && <Alert>{message ?? "Sign-in failed."}</Alert>}
+      {status === "error" && (
+        <div className="space-y-3">
+          <Alert>{message ?? "Sign-in failed."}</Alert>
+          <Button size="sm" variant="secondary" onClick={() => setAttempt((n) => n + 1)}>
+            Start again
+          </Button>
+        </div>
+      )}
 
       {status === "ok" && <Alert tone="info">Signed in. The account is now available under Connections.</Alert>}
 

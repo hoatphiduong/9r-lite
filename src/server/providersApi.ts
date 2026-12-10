@@ -5,6 +5,7 @@ import { db } from "./db";
 import { requireSession } from "./auth";
 import { isExecutable, PROVIDERS } from "./providers/registry";
 import {
+  failState,
   handleCallback,
   oauthCapability,
   oauthStatus,
@@ -61,7 +62,11 @@ oauthRoutes.get("/:provider/callback", async (c) => {
   const err = c.req.query("error");
   const fail = (message: string) =>
     c.redirect(`${origin}/callback?oauth=error&provider=${encodeURIComponent(provider)}&message=${encodeURIComponent(message)}`);
-  if (err) return fail(c.req.query("error_description") || err);
+  if (err) {
+    const message = c.req.query("error_description") || err;
+    if (state) failState(provider, state, message);
+    return fail(message);
+  }
   if (!code || !state) return fail("Missing code or state.");
   try {
     await handleCallback(provider, code, state);
@@ -96,7 +101,6 @@ oauthRoutes.post("/:provider/start", async (c) => {
 oauthRoutes.get("/:provider/status", (c) => {
   const state = c.req.query("state") ?? "";
   const item = oauthStatus(state);
-  if (!item) return c.json({ status: "unknown" });
   return c.json({ status: item.status, message: item.message ?? null, connectionId: item.connectionId ?? null });
 });
 

@@ -244,6 +244,12 @@ async function probe(row: ConnRow): Promise<ProbeResult> {
       const models = (json?.data ?? []).map((m: any) => String(m.id)).filter(Boolean);
       return { ok: true, status: res.status, models };
     }
+    // Codex, Kiro and Antigravity have no public model-list endpoint; their
+    // catalogs ship in the registry. The token refresh above already ran, so a
+    // dead refresh token still fails the probe.
+    if (def.format !== "gemini") {
+      return { ok: true, status: 200, models: (def.models ?? []).map((m) => m.id) };
+    }
     // gemini: key goes in the query string for API keys, header for OAuth.
     let url = base;
     if (row.auth_type === "apikey") {

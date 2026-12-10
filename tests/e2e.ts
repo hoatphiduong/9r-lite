@@ -952,6 +952,15 @@ let codexChats = 0;
   const oauthStatusRes = await json(`/api/oauth/codex/status?state=${encodeURIComponent(start.data.state)}`, { cookie });
   check("codex oauth status ok", oauthStatusRes.data?.status === "ok", oauthStatusRes.data);
 
+  const codexModels = await json(`/api/connections/${oauthStatusRes.data?.connectionId}/models`, { cookie });
+  const codexIds = (codexModels.data?.items ?? []).map((m: any) => m.id);
+  check(
+    "codex model sync returns the built-in catalog",
+    codexModels.status === 200 &&
+      ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"].every((id) => codexIds.includes(id)),
+    codexModels.data
+  );
+
   // expires_in was 300s, so the executor had to refresh before the first call;
   // the mock only accepts the refreshed bearer.
   const chat = await json("/v1/chat/completions", {
@@ -1283,6 +1292,31 @@ let codexChats = 0;
     pasteAfterLoopback.status === 200 && pasteAfterLoopback.data?.ok === true && typeof pasteAfterLoopback.data?.connectionId === "string",
     pasteAfterLoopback.data
   );
+  const pasteState = new URL(pasteUrl).searchParams.get("state") ?? "";
+  const storedOutcome = db
+    .query("SELECT connection_id FROM oauth_outcomes WHERE state = ?")
+    .get(pasteState) as { connection_id: string | null } | null;
+  check(
+    "spent oauth state keeps its outcome in the database across restarts",
+    storedOutcome?.connection_id === paste.data?.connectionId,
+    storedOutcome
+  );
+  const pastedStatus = await json(`/api/oauth/antigravity/status?state=${encodeURIComponent(pasteState)}`, { cookie });
+  check("oauth status of a pasted sign-in reads ok", pastedStatus.data?.status === "ok", pastedStatus.data);
+  const staleUrl = new URL(pasteUrl);
+  staleUrl.searchParams.set("state", "state-from-an-older-attempt");
+  const pasteStale = await json("/api/oauth/antigravity/complete", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ url: staleUrl.toString() }),
+  });
+  check(
+    "pasting a callback from another attempt explains the mismatch",
+    pasteStale.status === 400 && String(pasteStale.data?.message).includes("does not belong to the current sign-in"),
+    pasteStale.data
+  );
+  const staleStatus = await json("/api/oauth/antigravity/status?state=state-from-an-older-attempt", { cookie });
+  check("oauth status of an unknown state reads expired", staleStatus.data?.status === "expired", staleStatus.data);
 
   const agConn = db
     .query("SELECT data FROM provider_connections WHERE provider = 'antigravity' LIMIT 1")
