@@ -1305,6 +1305,8 @@ function OAuthModal({
   const [start, setStart] = useState<OAuthStart | null>(null);
   const [status, setStatus] = useState<"starting" | "waiting" | "ok" | "error">("starting");
   const [message, setMessage] = useState<string | null>(null);
+  const [callbackUrl, setCallbackUrl] = useState("");
+  const [completing, setCompleting] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const stopPolling = () => {
@@ -1361,6 +1363,26 @@ function OAuthModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [provider?.id]);
 
+  const completeWithCallback = async () => {
+    if (!provider || !callbackUrl.trim() || completing) return;
+    setCompleting(true);
+    try {
+      await api<{ ok: boolean; connectionId: string }>(`/api/oauth/${provider.id}/complete`, {
+        method: "POST",
+        json: { url: callbackUrl.trim() },
+      });
+      stopPolling();
+      setStatus("ok");
+      onDone();
+      toast.push("Signed in.", "success");
+    } catch (err) {
+      setStatus("error");
+      setMessage(err instanceof ApiError ? err.message : "Could not complete the sign-in.");
+    } finally {
+      setCompleting(false);
+    }
+  };
+
   const pollDevice = async () => {
     if (!provider || !start || start.flow !== "device") return;
     try {
@@ -1412,6 +1434,27 @@ function OAuthModal({
           <p className="text-xs text-text-faint">
             Waiting for the callback… You can close this dialog; the account appears once approved.
           </p>
+          {start.loopback && (
+            <div className="space-y-2 border-t border-border pt-3">
+              <p className="text-xs text-text-muted">
+                Signed in on another machine? After approving, the browser lands on a
+                <code className="mx-1 rounded bg-surface-2 px-1 font-mono">localhost</code>
+                page that cannot reach this server. Copy its full URL and paste it here.
+              </p>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  aria-label="Callback URL"
+                  value={callbackUrl}
+                  onChange={(e) => setCallbackUrl(e.target.value)}
+                  placeholder={`${start.redirectUri}?state=…&code=…`}
+                  className="h-9 min-w-0 flex-1 rounded-md border border-border-input bg-surface px-3 font-mono text-xs text-text placeholder:text-text-faint focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                />
+                <Button size="sm" loading={completing} onClick={() => void completeWithCallback()}>
+                  Complete sign-in
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

@@ -73,6 +73,7 @@ oauthRoutes.get("/:provider/callback", async (c) => {
 
 oauthRoutes.use("/:provider/start", requireSession);
 oauthRoutes.use("/:provider/status", requireSession);
+oauthRoutes.use("/:provider/complete", requireSession);
 oauthRoutes.use("/:provider/poll", requireSession);
 
 oauthRoutes.post("/:provider/start", async (c) => {
@@ -97,6 +98,50 @@ oauthRoutes.get("/:provider/status", (c) => {
   const item = oauthStatus(state);
   if (!item) return c.json({ status: "unknown" });
   return c.json({ status: item.status, message: item.message ?? null, connectionId: item.connectionId ?? null });
+});
+
+// Loopback providers (Google only accepts a localhost redirect for the
+// Antigravity client) send the browser to the machine running 9r-lite. When
+// the sign-in browser runs on another machine, the address-bar URL is pasted
+// here instead: the server swaps the code for tokens itself.
+oauthRoutes.post("/:provider/complete", async (c) => {
+  const provider = c.req.param("provider");
+  let body: { url?: unknown };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_body" }, 400);
+  }
+  if (typeof body.url !== "string" || !body.url.trim()) {
+    return c.json({ error: "missing_url", message: "Paste the full callback URL from the address bar." }, 400);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(body.url.trim());
+  } catch {
+    return c.json({ error: "invalid_url", message: "That is not a URL. Paste the full address bar contents." }, 400);
+  }
+  const err = parsed.searchParams.get("error");
+  if (err) {
+    return c.json(
+      { error: "callback_error", message: parsed.searchParams.get("error_description") || err },
+      400
+    );
+  }
+  const code = parsed.searchParams.get("code");
+  const state = parsed.searchParams.get("state");
+  if (!code || !state) {
+    return c.json(
+      { error: "missing_code", message: "The URL has no code and state. Copy it from the page the sign-in redirected to." },
+      400
+    );
+  }
+  try {
+    const connectionId = await handleCallback(provider, code, state);
+    return c.json({ ok: true, connectionId });
+  } catch (e) {
+    return c.json({ error: "oauth_complete_failed", message: e instanceof Error ? e.message : "Sign-in failed." }, 400);
+  }
 });
 
 oauthRoutes.post("/:provider/poll", async (c) => {

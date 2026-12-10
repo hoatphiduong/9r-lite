@@ -1236,6 +1236,34 @@ let codexChats = 0;
     { status: callback.status, body: callbackText.slice(0, 200) }
   );
 
+  // The same loopback flow when the sign-in browser runs on another machine:
+  // the user pastes the callback URL from the address bar instead.
+  const startPaste = await json("/api/oauth/antigravity/start", { method: "POST", cookie });
+  check("antigravity oauth start for pasted callback", startPaste.status === 200 && typeof startPaste.data?.url === "string", startPaste.data);
+  const authorizePaste = await fetch(startPaste.data.url, { redirect: "manual" });
+  const pasteUrl = authorizePaste.headers.get("location") ?? "";
+  check(
+    "mock authorize redirects to a paste-ready callback URL",
+    authorizePaste.status === 302 && pasteUrl.startsWith(startPaste.data.redirectUri) && pasteUrl.includes("code="),
+    { status: authorizePaste.status, pasteUrl: pasteUrl.slice(0, 120) }
+  );
+  const pasteBad = await json("/api/oauth/antigravity/complete", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ url: "not a url" }),
+  });
+  check("pasted callback rejects a non-URL", pasteBad.status === 400, pasteBad.data);
+  const paste = await json("/api/oauth/antigravity/complete", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ url: pasteUrl }),
+  });
+  check(
+    "pasted callback completes the sign-in without a loopback hit",
+    paste.status === 200 && paste.data?.ok === true && typeof paste.data?.connectionId === "string",
+    paste.data
+  );
+
   const agConn = db
     .query("SELECT data FROM provider_connections WHERE provider = 'antigravity' LIMIT 1")
     .get() as { data: string } | null;
