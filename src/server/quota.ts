@@ -472,18 +472,39 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
   },
 };
 
-export function quotaSupported(provider: string, authType?: string): boolean {
+function hasImportedFreePiLogin(data?: string | Record<string, any>): boolean {
+  let parsed: Record<string, any> | undefined;
+  if (typeof data === "string") {
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      return false;
+    }
+  } else {
+    parsed = data;
+  }
+  return parsed?.importedFrom === "free-pi";
+}
+
+export function isFreePiInferenceKey(provider: string, data?: string | Record<string, any>): boolean {
+  return provider === "free-pi" && !hasImportedFreePiLogin(data);
+}
+
+export function quotaSupported(provider: string, authType?: string, data?: string | Record<string, any>): boolean {
+  if (isFreePiInferenceKey(provider, data)) return false;
   const fetcher = QUOTA_FETCHERS[provider];
   if (!fetcher) return false;
   return !authType || fetcher.authTypes.includes(authType as "oauth" | "apikey");
 }
 
-export function providerQuotaNote(provider: string): string | null {
+export function providerQuotaNote(provider: string, data?: string | Record<string, any>): string | null {
   if (provider === "groq") {
     return "Shows the most recent Groq rate-limit headers seen on requests; check Groq Console for current limits before sending traffic.";
   }
   if (provider === "free-pi") {
-    return "Import your Free-Pi CLI login to read your remaining daily credits and wallet balance.";
+    return isFreePiInferenceKey(provider, data)
+      ? "Free-Pi does not provide quota details for inference API keys. Use free-pi-cli /usage, or import the CLI login to see account quota."
+      : "Shows account allowance and wallet balance from the imported Free-Pi CLI login.";
   }
   if (provider === "qoder") {
     return "Add a Qoder personal access token as the key to read your remaining Credits.";
@@ -569,6 +590,10 @@ function durationMs(value: string): number {
 
 export async function syncConnectionQuota(conn: ConnRow): Promise<QuotaSnapshot> {
   const now = Date.now();
+  const data = parseData(conn);
+  if (isFreePiInferenceKey(conn.provider, data)) {
+    return { windows: [], plan: null, note: providerQuotaNote(conn.provider, data), fetchedAt: now, error: null };
+  }
   const fetcher = QUOTA_FETCHERS[conn.provider];
   let snapshot: QuotaSnapshot;
   if (!fetcher || !fetcher.authTypes.includes(conn.auth_type as "oauth" | "apikey")) {
@@ -633,6 +658,10 @@ export async function syncQuotas(ids?: string[]): Promise<{ synced: number; fail
   let failed = 0;
   let skipped = 0;
   for (const conn of conns) {
+    if (isFreePiInferenceKey(conn.provider, conn.data)) {
+      skipped++;
+      continue;
+    }
     const fetcher = QUOTA_FETCHERS[conn.provider];
     if (!fetcher || !fetcher.authTypes.includes(conn.auth_type as "oauth" | "apikey")) {
       skipped++;

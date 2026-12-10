@@ -1507,6 +1507,39 @@ check("node created", node.status === 201, node.data);
     openRouterQuota?.providerQuota?.windows?.some((w: any) => w.id === "credits" && w.remaining === 14.5 && w.limit === 20 && w.unit === "USD"),
     openRouterQuota?.providerQuota
   );
+
+  const freePiInference = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ provider: "free-pi", apiKey: "test-key" }),
+  });
+  const freePiInferenceId = freePiInference.data?.item?.id ?? "";
+  const inferenceRowsBefore = await json("/api/usage/quota", { cookie });
+  const freePiInferenceRow = (inferenceRowsBefore.data?.items ?? []).find((r: any) => r.id === freePiInferenceId);
+  const freePiStatsBefore = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
+  const freePiInferenceRefresh = await json("/api/usage/quota/refresh", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ id: freePiInferenceId }),
+  });
+  const freePiStatsAfter = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
+  check(
+    "inference API keys explain quota is not available and keep gateway counters",
+    freePiInferenceRow?.quotaSupported === false &&
+      String(freePiInferenceRow?.quotaNote).includes("does not provide quota details for inference API keys") &&
+      freePiInferenceRow?.providerQuota === null &&
+      typeof freePiInferenceRow?.requestsToday === "number",
+    freePiInferenceRow
+  );
+  check(
+    "quota refresh skips inference keys without calling the CLI account API",
+    freePiInferenceRefresh.status === 200 &&
+      freePiInferenceRefresh.data?.skipped === 1 &&
+      JSON.stringify(freePiStatsBefore?.quotaPaths) === JSON.stringify(freePiStatsAfter?.quotaPaths),
+    { refresh: freePiInferenceRefresh.data, before: freePiStatsBefore?.quotaPaths, after: freePiStatsAfter?.quotaPaths }
+  );
+  await json(`/api/connections/${freePiInferenceId}`, { method: "DELETE", cookie });
+
   const groqKey = await json("/api/keys", { method: "POST", cookie, body: JSON.stringify({ name: "E2E Groq quota" }) });
   const groqChat = await json("/v1/chat/completions", {
     method: "POST",

@@ -231,7 +231,7 @@ usageRoutes.get("/quota", (c) => {
   const start = rangeStart("today");
   const conns = db
     .query(
-      `SELECT id, provider, auth_type, name, priority, is_active, rate_limited_until, test_status, last_error
+      `SELECT id, provider, auth_type, name, priority, is_active, rate_limited_until, test_status, last_error, data
          FROM provider_connections ORDER BY provider ASC, priority ASC`
     )
     .all() as Record<string, any>[];
@@ -262,9 +262,9 @@ usageRoutes.get("/quota", (c) => {
         testStatus: row.test_status,
         lastError: row.last_error,
         cooldownUntil: row.rate_limited_until,
-        quotaSupported: quotaSupported(row.provider, row.auth_type),
-        quotaNote: providerQuotaNote(row.provider),
-        providerQuota: storedQuota(row.id),
+        quotaSupported: quotaSupported(row.provider, row.auth_type, row.data),
+        quotaNote: providerQuotaNote(row.provider, row.data),
+        providerQuota: quotaSupported(row.provider, row.auth_type, row.data) ? storedQuota(row.id) : null,
         checkin: minimaxProvider(row.provider) ? storedCheckin(row.id) : null,
         requestsToday: s?.requests ?? 0,
         errorsToday: s?.errors ?? 0,
