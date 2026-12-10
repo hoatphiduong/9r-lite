@@ -496,6 +496,9 @@ export function cooldownFor(status: number, retryAfterHeader?: string | null, bo
     return 60_000;
   }
   if (status === 401 || status === 403) return 5 * 60_000;
+  // Upstream gateways (Free-Pi included) 502 under short bursts and recover in
+  // seconds, so a transient 5xx parks the key only briefly.
+  if (status === 502 || status === 503 || status === 504) return 10_000;
   return 30_000;
 }
 

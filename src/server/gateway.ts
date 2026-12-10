@@ -123,6 +123,12 @@ const MAX_BODY_BYTES = Math.max(1_024, Number(process.env.MAX_BODY_BYTES ?? 8 * 
 const RATE_LIMIT_PER_MIN = Math.max(0, Number(process.env.GATEWAY_RATE_LIMIT ?? 300));
 const MAX_CONCURRENCY = Math.max(0, Number(process.env.GATEWAY_MAX_CONCURRENCY ?? 32));
 
+// Free-Pi (and similar gateways) answer transient 502/503s under bursts; one
+// quick retry on the same account usually lands on a healthy backend.
+const TRANSIENT_UPSTREAM = new Set([502, 503]);
+const TRANSIENT_RETRY_DELAY_MS = Math.max(0, Number(process.env.UPSTREAM_RETRY_DELAY_MS ?? 400));
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const hits = new Map<string, number[]>();
 let inFlight = 0;
 
@@ -474,6 +480,17 @@ async function attemptOnce(
   let upstream: Response;
   try {
     upstream = await callUpstream(exec, body, c.req.raw.signal);
+    // A transient 5xx usually means the upstream gateway is congested, not that
+    // the key is bad, so retry once before cooling the account down.
+    if (TRANSIENT_UPSTREAM.has(upstream.status) && !c.req.raw.signal.aborted) {
+      try {
+        await upstream.body?.cancel();
+      } catch {
+        /* the body is already unusable */
+      }
+      await delay(TRANSIENT_RETRY_DELAY_MS);
+      if (!c.req.raw.signal.aborted) upstream = await callUpstream(exec, body, c.req.raw.signal);
+    }
   } catch (err) {
     const aborted = c.req.raw.signal.aborted;
     console.error(`[9r] upstream fetch failed for ${redactUrl(exec.url)}:`, err);

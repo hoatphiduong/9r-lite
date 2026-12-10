@@ -12,6 +12,7 @@ const mockStats: {
   freePiChatPath: string | null;
   freePiChatModel: string | null;
   quotaPaths: string[];
+  flakyCalls: Map<string, number>;
 } = {
   chatRequests: 0,
   lastChatBody: null,
@@ -21,6 +22,7 @@ const mockStats: {
   freePiChatPath: null,
   freePiChatModel: null,
   quotaPaths: [],
+  flakyCalls: new Map(),
 };
 
 const enc = new TextEncoder();
@@ -155,6 +157,11 @@ Bun.serve({
         { status: 429, headers: { "retry-after": "2" } }
       );
     }
+    // A key the upstream keeps failing: proves the gateway parks only that key
+    // briefly and lets its siblings answer.
+    if (req.headers.get("authorization") === "Bearer always-502-key") {
+      return Response.json({ error: { message: "upstream gateway overloaded" } }, { status: 502 });
+    }
 
     // ------------------------------------------------------------ free-pi
     // One origin serves everything: /me validates the shared CLI token,
@@ -257,6 +264,15 @@ Bun.serve({
       mockStats.lastChatPath = url.pathname;
       mockStats.pathModels[url.pathname] = typeof body.model === "string" ? body.model : null;
       const model = body.model || "mock-1";
+
+      // Transient upstream congestion: the first call per key gets a 502 and
+      // the retry succeeds, like Free-Pi under bursts.
+      if (model === "mock-flaky-502") {
+        const token = req.headers.get("authorization") ?? "";
+        const calls = (mockStats.flakyCalls.get(token) ?? 0) + 1;
+        mockStats.flakyCalls.set(token, calls);
+        if (calls === 1) return Response.json({ error: { message: "upstream gateway overloaded" } }, { status: 502 });
+      }
 
       // Provider-side "model is off" rejection: 400 about the model, not the
       // key. The gateway must keep the connection healthy but let a combo try

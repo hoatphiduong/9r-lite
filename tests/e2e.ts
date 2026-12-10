@@ -347,6 +347,56 @@ check("aborted stream recorded", abortedRow?.status === "aborted", abortedRow);
   check("client abort does not cool the connection", !!mainConn && !mainConn.rateLimitedUntil, mainConn);
 }
 
+// ------------------------------------------------- transient 502 resilience
+{
+  // One quick retry on the same key covers a congested upstream (Free-Pi 502s
+  // under bursts), so the client still gets 200.
+  const flaky = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "e2e/mock-flaky-502", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "a transient upstream 502 is retried once and answers 200",
+    flaky.status === 200 && flaky.data?.choices?.[0]?.message?.content === "pong",
+    flaky.data
+  );
+  const flakyConn = (await json("/api/connections", { cookie })).data?.items?.find((item: any) => item.id === connId);
+  check("the retried key ends healthy", !!flakyConn && !flakyConn.rateLimitedUntil, flakyConn);
+
+  // A key whose upstream keeps failing for this model is parked only briefly,
+  // so siblings on the same endpoint can serve the request immediately.
+  const deadConn = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "E2E always-502", baseUrl: `${MOCK_BASE}/sib/v1`, apiKey: "always-502-key", prefix: "sib" }),
+  });
+  const deadId = deadConn.data?.item?.id ?? "";
+  const siblingConn = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "E2E sibling", baseUrl: `${MOCK_BASE}/sib/v1`, apiKey: "test-key", prefix: "sib" }),
+  });
+  const siblingId = siblingConn.data?.item?.id ?? "";
+  const servedBySibling = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "sib/mock-1", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "a failing key does not block its siblings on the same endpoint",
+    servedBySibling.status === 200 && servedBySibling.data?.choices?.[0]?.message?.content === "pong",
+    servedBySibling.data
+  );
+  const deadAfter = (await json("/api/connections", { cookie })).data?.items?.find((item: any) => item.id === deadId);
+  check(
+    "the failing key rests in a short cooldown",
+    !!deadAfter?.rateLimitedUntil && deadAfter.rateLimitedUntil - Date.now() <= 15_000,
+    deadAfter
+  );
+  for (const id of [deadId, siblingId]) if (id) await json(`/api/connections/${id}`, { method: "DELETE", cookie });
+}
+
 {
   // Created here rather than up front so the basic routing checks above only
   // see the healthy account.
