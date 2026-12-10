@@ -178,7 +178,10 @@ export default function Layout({ onLoggedOut }: { onLoggedOut: () => void }) {
         </header>
 
         <main className="mx-auto max-w-[1280px] px-4 py-6 lg:px-8 lg:py-8">
-          <Outlet />
+          {/* Keyed so the fade replays on navigation without remounting stateful pages mid-visit. */}
+          <div key={location.pathname} className="motion-page">
+            <Outlet />
+          </div>
         </main>
       </div>
     </div>

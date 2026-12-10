@@ -437,14 +437,14 @@ export function Modal({
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-overlay/40" onClick={onClose} aria-hidden="true" />
+      <div className="motion-backdrop absolute inset-0 bg-overlay/40" onClick={onClose} aria-hidden="true" />
       <div
         ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         className={cx(
-          "relative w-full rounded-2xl border border-border bg-surface p-5 shadow-modal",
+          "motion-panel relative w-full rounded-2xl border border-border bg-surface p-5 shadow-modal",
           width
         )}
       >
@@ -524,7 +524,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
           <div
             key={t.id}
             role="status"
-            className="pointer-events-auto flex items-center gap-2.5 rounded-lg border border-border bg-surface px-4 py-3 text-sm shadow-pop"
+            className="motion-toast pointer-events-auto flex items-center gap-2.5 rounded-lg border border-border bg-surface px-4 py-3 text-sm shadow-pop"
           >
             <span
               className={cx(
