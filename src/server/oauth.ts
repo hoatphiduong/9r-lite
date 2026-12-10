@@ -6,11 +6,12 @@ import { getProvider, type OAuthDef, type ProviderDef } from "./providers/regist
 import { decryptSecret, encryptSecret } from "./crypto";
 import type { ConnRow } from "./router";
 
-type Pending = { status: "pending" | "ok" | "error"; message?: string; connectionId?: string; updated: number };
+type Pending = { status: "pending" | "ok" | "error"; provider?: string; message?: string; connectionId?: string; updated: number };
 
 const pending = new Map<string, Pending>();
 const refreshing = new Map<string, Promise<string>>();
 const listeners = new Map<string, { port: number; stop: () => void }>();
+const completing = new Map<string, Promise<string>>();
 
 // PKCE verifier per pending device sign-in, keyed by the code the UI polls
 // with (device_code, or user_code for providers that send none — MiniMax).
@@ -193,7 +194,7 @@ export async function startCodeFlow(providerId: string, publicOrigin: string) {
     "INSERT INTO oauth_states (state, provider, code_verifier, redirect_to, expires_at) VALUES (?, ?, ?, ?, ?)",
     [state, providerId, verifier, redirectUri, Date.now() + 10 * 60_000]
   );
-  pending.set(state, { status: "pending", updated: Date.now() });
+  pending.set(state, { status: "pending", provider: providerId, updated: Date.now() });
 
   const params = new URLSearchParams({
     response_type: "code",
@@ -310,6 +311,15 @@ export function oauthStatus(state: string): Pending | null {
 }
 
 export async function handleCallback(providerId: string, code: string, state: string) {
+  // The loopback listener and a pasted URL can carry the same callback. Share
+  // one exchange, and replay its result instead of reporting a spent state as
+  // expired.
+  const done = pending.get(state);
+  if (done?.provider === providerId && done.status === "ok" && done.connectionId) return done.connectionId;
+  if (done?.provider === providerId && done.status === "error") throw new Error(done.message ?? "Sign-in failed.");
+  const inFlight = completing.get(state);
+  if (inFlight) return inFlight;
+
   const row = db
     .query("SELECT provider, code_verifier, redirect_to, expires_at FROM oauth_states WHERE state = ?")
     .get(state) as { provider: string; code_verifier: string | null; redirect_to: string | null; expires_at: number } | null;
@@ -319,10 +329,25 @@ export async function handleCallback(providerId: string, code: string, state: st
   db.run("DELETE FROM oauth_states WHERE state = ?", [state]);
   const def = getProvider(providerId);
   if (!def?.oauth) throw new Error("Unknown OAuth provider.");
-  const tokens = await exchangeCode(def.oauth, code, row.code_verifier ?? "", row.redirect_to ?? "");
-  const connectionId = await completeTokens(providerId, tokens);
-  pending.set(state, { status: "ok", connectionId, updated: Date.now() });
-  return connectionId;
+  const oauth = def.oauth;
+  const task = (async () => {
+    try {
+      const tokens = await exchangeCode(oauth, code, row.code_verifier ?? "", row.redirect_to ?? "");
+      const connectionId = await completeTokens(providerId, tokens);
+      pending.set(state, { status: "ok", provider: providerId, connectionId, updated: Date.now() });
+      return connectionId;
+    } catch (e) {
+      const message = String(e instanceof Error ? e.message : e);
+      pending.set(state, { status: "error", provider: providerId, message, updated: Date.now() });
+      throw e;
+    }
+  })();
+  completing.set(state, task);
+  try {
+    return await task;
+  } finally {
+    completing.delete(state);
+  }
 }
 
 function startLoopbackListener(def: ProviderDef, requestedPort: number, path: string) {
@@ -346,7 +371,7 @@ function startLoopbackListener(def: ProviderDef, requestedPort: number, path: st
             headers: { "content-type": "text/html; charset=utf-8" },
           });
         } catch (e) {
-          if (state) pending.set(state, { status: "error", message: String(e instanceof Error ? e.message : e), updated: Date.now() });
+          if (state) pending.set(state, { status: "error", provider: def.id, message: String(e instanceof Error ? e.message : e), updated: Date.now() });
           return new Response(`<h2>Sign-in failed</h2><p>${e instanceof Error ? e.message : e}</p>`, {
             status: 400,
             headers: { "content-type": "text/html; charset=utf-8" },

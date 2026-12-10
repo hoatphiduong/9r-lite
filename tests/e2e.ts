@@ -1263,6 +1263,26 @@ let codexChats = 0;
     paste.status === 200 && paste.data?.ok === true && typeof paste.data?.connectionId === "string",
     paste.data
   );
+  const pasteAgain = await json("/api/oauth/antigravity/complete", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ url: pasteUrl }),
+  });
+  check(
+    "pasting the same callback URL again replays the connection",
+    pasteAgain.status === 200 && pasteAgain.data?.connectionId === paste.data?.connectionId,
+    pasteAgain.data
+  );
+  const pasteAfterLoopback = await json("/api/oauth/antigravity/complete", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ url: redirectTo }),
+  });
+  check(
+    "pasting a URL the loopback listener already completed replays the connection",
+    pasteAfterLoopback.status === 200 && pasteAfterLoopback.data?.ok === true && typeof pasteAfterLoopback.data?.connectionId === "string",
+    pasteAfterLoopback.data
+  );
 
   const agConn = db
     .query("SELECT data FROM provider_connections WHERE provider = 'antigravity' LIMIT 1")
