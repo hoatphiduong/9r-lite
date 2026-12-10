@@ -16,7 +16,7 @@ export type Exec = {
   connectionId: string;
   label: string;
   project?: string; // antigravity loadCodeAssist project
-  streamOnly?: boolean; // upstream only speaks SSE; aggregate for JSON clients
+  streamOnly?: boolean; // request SSE even for JSON clients, then aggregate
 };
 
 function dataOf(conn: ConnRow): Record<string, any> {
@@ -78,6 +78,10 @@ export async function buildExec(
       headers,
       connectionId: conn.id,
       label: conn.name ?? def.label,
+      // Free-Pi answers non-stream requests only once the whole completion is
+      // generated, which trips the header timeout on long answers. Ask for SSE
+      // and aggregate for JSON clients instead.
+      streamOnly: true,
     };
   }
   for (const [k, v] of Object.entries(def.headers ?? {})) headers[k] = v;
@@ -159,7 +163,16 @@ export async function buildExec(
     };
   }
   headers.authorization = `Bearer ${token}`;
-  return { provider: def.id, format: "openai", model: target.model, url: `${base}/chat/completions`, headers, connectionId: conn.id, label: conn.name ?? def.label };
+  return {
+    provider: def.id,
+    format: "openai",
+    model: target.model,
+    url: `${base}/chat/completions`,
+    headers,
+    connectionId: conn.id,
+    label: conn.name ?? def.label,
+    ...(def.id === "free-pi" ? { streamOnly: true } : {}),
+  };
 }
 
 /** Strip credential-bearing query parameters before a URL is logged or stored. */

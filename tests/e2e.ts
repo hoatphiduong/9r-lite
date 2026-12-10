@@ -2365,6 +2365,11 @@ check("node created", node.status === 201, node.data);
     frepiStats?.freePiChatPath === "/v1/chat/completions" && frepiStats?.freePiChatModel === "mock-frepi-1",
     frepiStats
   );
+  check(
+    "free-pi non-stream chat is sent upstream as SSE",
+    frepiStats?.lastChatBody?.stream === true,
+    frepiStats?.lastChatBody
+  );
 
   const frepiStream = await fetch(`${BASE}/v1/chat/completions`, {
     method: "POST",
@@ -2427,6 +2432,12 @@ check("node created", node.status === 201, node.data);
     "free-pi preset chat reaches the inference host without CLI headers",
     presetChat.status === 200 && presetChat.data?.choices?.[0]?.message?.content === "pong",
     presetChat.data
+  );
+  const presetStats = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
+  check(
+    "free-pi preset non-stream chat is sent upstream as SSE",
+    presetStats?.lastChatBody?.stream === true,
+    presetStats?.lastChatBody
   );
 
   const dead = await json("/api/connections", {

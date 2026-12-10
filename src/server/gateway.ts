@@ -475,7 +475,8 @@ async function attemptOnce(
   }
 
   const hub = { ...hubBase, ...modelOverrides(target.provider, target.model) };
-  const body = providerBody(exec, hub, wantStream);
+  const upstreamStream = wantStream || exec.streamOnly === true;
+  const body = providerBody(exec, hub, upstreamStream);
 
   let upstream: Response;
   try {
@@ -622,47 +623,52 @@ async function attemptOnce(
   }
 
   if (!wantStream && exec.streamOnly && upstream.body) {
-    const state: ChunkState = { usage: null, finishReason: null };
-    try {
-      const result = await aggregateChunks(upstreamChunks(exec.format, upstream.body, requested, state));
-      const completionChars = result.content.length + (result.toolCalls.length ? JSON.stringify(result.toolCalls).length : 0);
-      const usage = state.usage ?? estimatedUsage(promptChars, completionChars);
-      attemptLog("ok", usage, { aggregated: true, ms: Date.now() - started });
+    const ctype = (upstream.headers.get("content-type") ?? "").toLowerCase();
+    // An upstream that ignored stream=true and answered plain JSON skips the
+    // fold below and goes through the regular JSON path instead.
+    if (ctype.includes("text/event-stream")) {
+      const state: ChunkState = { usage: null, finishReason: null };
+      try {
+        const result = await aggregateChunks(upstreamChunks(exec.format, upstream.body, requested, state));
+        const completionChars = result.content.length + (result.toolCalls.length ? JSON.stringify(result.toolCalls).length : 0);
+        const usage = state.usage ?? estimatedUsage(promptChars, completionChars);
+        attemptLog("ok", usage, { aggregated: true, ms: Date.now() - started });
 
-      const hubJson: Any = {
-        id: `chatcmpl-${crypto.randomUUID()}`,
-        object: "chat.completion",
-        created: Math.floor(Date.now() / 1000),
-        model: requested,
-        choices: [
-          {
-            index: 0,
-            message: {
-              role: "assistant",
-              content: result.content || (result.toolCalls.length ? null : ""),
-              ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {}),
+        const hubJson: Any = {
+          id: `chatcmpl-${crypto.randomUUID()}`,
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model: requested,
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: result.content || (result.toolCalls.length ? null : ""),
+                ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {}),
+              },
+              finish_reason: state.finishReason ?? (result.toolCalls.length ? "tool_calls" : "stop"),
             },
-            finish_reason: state.finishReason ?? (result.toolCalls.length ? "tool_calls" : "stop"),
+          ],
+          usage: {
+            prompt_tokens: usage.prompt,
+            completion_tokens: usage.completion,
+            total_tokens: usage.prompt + usage.completion,
+            prompt_tokens_details: { cached_tokens: usage.cached },
           },
-        ],
-        usage: {
-          prompt_tokens: usage.prompt,
-          completion_tokens: usage.completion,
-          total_tokens: usage.prompt + usage.completion,
-          prompt_tokens_details: { cached_tokens: usage.cached },
-        },
-      };
-      const clientJson = format === "claude" ? openAIResponseToClaude(hubJson, requested) : hubJson;
-      return { done: true, ok: true, response: Response.json(clientJson) };
-    } catch (err) {
-      const aborted = c.req.raw.signal.aborted;
-      attemptLog(aborted ? "aborted" : "error", null, {
-        error: String(err),
-        aggregated: true,
-        ms: Date.now() - started,
-      });
-      if (aborted) return { done: true, response: new Response(null, { status: 499 }) };
-      return { done: false, failure: { status: 502, message: "The upstream stream ended unexpectedly." } };
+        };
+        const clientJson = format === "claude" ? openAIResponseToClaude(hubJson, requested) : hubJson;
+        return { done: true, ok: true, response: Response.json(clientJson) };
+      } catch (err) {
+        const aborted = c.req.raw.signal.aborted;
+        attemptLog(aborted ? "aborted" : "error", null, {
+          error: String(err),
+          aggregated: true,
+          ms: Date.now() - started,
+        });
+        if (aborted) return { done: true, response: new Response(null, { status: 499 }) };
+        return { done: false, failure: { status: 502, message: "The upstream stream ended unexpectedly." } };
+      }
     }
   }
 
