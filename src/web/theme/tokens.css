@@ -149,22 +149,23 @@ body { margin: 0; font-size: var(--9r-text-base); line-height: var(--9r-text-bas
 :focus-visible { outline: 2px solid var(--9r-focus-ring); outline-offset: 2px; }
 
 /* motion — short, transform/opacity only so clicks feel smooth without jank */
-@keyframes 9r-fade-in {
+/* Keyframe names must not start with a digit; Lightning CSS rejects `9r-…`. */
+@keyframes r9-fade-in {
   from { opacity: 0; }
   to { opacity: 1; }
 }
-@keyframes 9r-panel-in {
+@keyframes r9-panel-in {
   from { opacity: 0; transform: translateY(6px) scale(.98); }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
-@keyframes 9r-rise-in {
+@keyframes r9-rise-in {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .motion-page { animation: 9r-fade-in 160ms var(--9r-motion-ease) both; }
-  .motion-backdrop { animation: 9r-fade-in 140ms ease-out both; }
-  .motion-panel { animation: 9r-panel-in 180ms var(--9r-motion-ease) both; }
-  .motion-toast { animation: 9r-rise-in 180ms var(--9r-motion-ease) both; }
-  .motion-list > * { animation: 9r-fade-in 140ms ease-out both; }
+  .motion-page { animation: r9-fade-in 160ms var(--9r-motion-ease) both; }
+  .motion-backdrop { animation: r9-fade-in 140ms ease-out both; }
+  .motion-panel { animation: r9-panel-in 180ms var(--9r-motion-ease) both; }
+  .motion-toast { animation: r9-rise-in 180ms var(--9r-motion-ease) both; }
+  .motion-list > * { animation: r9-fade-in 140ms ease-out both; }
 }
