@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { FREEPI_ORIGIN, PROVIDERS } from "./providers/registry";
+import { FREEPI_ORIGIN, PROVIDERS, basePricing, costMicro } from "./providers/registry";
 
 type Migration = { key: string; sql: string; run?: (db: Database) => void };
 
@@ -226,6 +226,37 @@ function moveFreePiApiKeysToInferenceHost(db: Database) {
       Date.now(),
       row.id,
     ]);
+  }
+}
+
+// Usage rows written before the price table knew upstream-decorated ids
+// (deepseek-v4.1-flash-1017-free) carry cost_micro = 0. Recompute those from
+// the stored tokens so historical totals match the current list prices.
+function repricingUsageHistory(db: Database) {
+  const rows = db
+    .query(
+      `SELECT id, provider, model, prompt_tokens, completion_tokens, cached_tokens
+         FROM usage_history WHERE cost_micro = 0 AND model IS NOT NULL
+           AND (prompt_tokens > 0 OR completion_tokens > 0)`
+    )
+    .all() as {
+    id: number;
+    provider: string | null;
+    model: string;
+    prompt_tokens: number;
+    completion_tokens: number;
+    cached_tokens: number;
+  }[];
+  const update = db.prepare("UPDATE usage_history SET cost_micro = ? WHERE id = ?");
+  for (const row of rows) {
+    const price = basePricing(row.model);
+    if (price.input === 0 && price.output === 0 && price.cached === 0) continue;
+    const cost = costMicro(price, {
+      prompt: row.prompt_tokens,
+      completion: row.completion_tokens,
+      cached: row.cached_tokens,
+    });
+    if (cost > 0) update.run(cost, row.id);
   }
 }
 
@@ -469,6 +500,11 @@ const MIGRATIONS: Migration[] = [
     key: "012-freepi-apikey-base",
     sql: "",
     run: moveFreePiApiKeysToInferenceHost,
+  },
+  {
+    key: "013-reprice-usage-history",
+    sql: "",
+    run: repricingUsageHistory,
   },
 ];
 

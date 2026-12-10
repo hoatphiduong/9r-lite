@@ -111,5 +111,24 @@ check("pasted free-pi rows drop the account host base", dataOf("fp-pasted").base
 check("proxied free-pi rows keep their base", dataOf("fp-proxy").baseUrl === "https://proxy.example/v1", dataOf("fp-proxy"));
 check("imported free-pi rows keep their stored base", dataOf("fp-imported").baseUrl === "https://api.freepi.ai/v1", dataOf("fp-imported"));
 
+// Usage rows written before the price table knew decorated upstream ids carry
+// cost 0; migration 013 reprices them from their stored tokens.
+db.run("DELETE FROM schema_migrations WHERE key = '013-reprice-usage-history'");
+db.run(
+  `INSERT INTO usage_history (ts, provider, model, endpoint, prompt_tokens, completion_tokens, cached_tokens, cost_micro, status)
+   VALUES (?, 'openai-compatible', 'deepseek/deepseek-v4.1-flash-1017-free', '/v1/chat/completions', 1000000, 1000000, 0, 0, 'ok')`,
+  [now]
+);
+db.run(
+  `INSERT INTO usage_history (ts, provider, model, endpoint, prompt_tokens, completion_tokens, cached_tokens, cost_micro, status)
+   VALUES (?, 'openai-compatible', 'mystery-model-x', '/v1/chat/completions', 1000000, 1000000, 0, 0, 'ok')`,
+  [now]
+);
+runMigrations(db);
+const priced = db.query("SELECT cost_micro FROM usage_history WHERE model LIKE '%deepseek-v4.1-flash%'").get() as any;
+const unpriced = db.query("SELECT cost_micro FROM usage_history WHERE model = 'mystery-model-x'").get() as any;
+check("repricing fills cost for decorated known ids", priced?.cost_micro === 1_370_000, priced);
+check("repricing leaves unknown models at zero", unpriced?.cost_micro === 0, unpriced);
+
 db.close();
 console.log("migrate-prefixes PASS");
