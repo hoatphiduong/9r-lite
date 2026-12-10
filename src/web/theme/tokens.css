@@ -135,11 +135,14 @@
 }
 
 /* base */
+/* A stable gutter keeps the page from shifting sideways whenever a click
+   changes the page height (expanding groups, switching routes). */
 html {
   font-family: var(--9r-font-sans);
   color: var(--9r-text);
   background: var(--9r-bg);
   -webkit-font-smoothing: antialiased;
+  scrollbar-gutter: stable;
 }
 body { margin: 0; font-size: var(--9r-text-base); line-height: var(--9r-text-base--line); }
 ::selection { background: var(--9r-accent-soft); color: var(--9r-text); }

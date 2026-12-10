@@ -47,7 +47,9 @@ export function Button({
       disabled={rest.disabled || loading}
       aria-busy={loading || undefined}
       className={cx(
-        "inline-flex select-none items-center justify-center rounded-lg font-semibold transition-colors duration-100 ease-product",
+        "relative inline-flex select-none items-center justify-center rounded-lg font-semibold",
+        "transition-[background-color,color,box-shadow,border-color] duration-150 ease-product",
+        "active:scale-[0.985]",
         FOCUS,
         "disabled:pointer-events-none disabled:opacity-45",
         variants[variant],
@@ -55,13 +57,17 @@ export function Button({
         className
       )}
     >
+      {/* Overlay keeps the label width steady while a request is running, so
+          the button never reflows under the cursor. */}
       {loading && (
         <span
           aria-hidden="true"
-          className="size-3.5 animate-spin rounded-full border-2 border-current border-t-transparent"
-        />
+          className="absolute inset-0 grid place-items-center"
+        >
+          <span className="size-3.5 animate-spin rounded-full border-2 border-current border-t-transparent" />
+        </span>
       )}
-      {children}
+      <span className={cx("inline-flex items-center gap-2", loading && "opacity-0")}>{children}</span>
     </button>
   );
 }
@@ -80,7 +86,8 @@ export function IconButton({
       aria-label={label}
       title={label}
       className={cx(
-        "inline-flex items-center justify-center rounded-md text-text-muted transition-colors duration-100 ease-product",
+        "inline-flex items-center justify-center rounded-md text-text-muted",
+        "transition-[color,background-color,transform] duration-150 ease-product active:scale-[0.94]",
         "hover:bg-surface-2 hover:text-text",
         FOCUS,
         "disabled:pointer-events-none disabled:opacity-45",

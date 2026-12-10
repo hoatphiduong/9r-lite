@@ -650,7 +650,7 @@ export default function Providers() {
                       )}
                     </div>
                     {isExpanded && (
-                      <ul className="divide-y divide-border border-t border-border">
+                      <ul className="motion-list divide-y divide-border border-t border-border">
                         {group.items.map((conn) => (
                           <li key={conn.id} className="flex flex-wrap items-center justify-between gap-3 py-3 pl-6">
                             <div className="flex min-w-0 items-center gap-3">
