@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { PROVIDERS } from "./providers/registry";
+import { FREEPI_ORIGIN, PROVIDERS } from "./providers/registry";
 
 type Migration = { key: string; sql: string; run?: (db: Database) => void };
 
@@ -198,6 +198,28 @@ function clearLegacyFreePiBaseUrl(db: Database) {
   for (const row of rows) {
     const data = parseJson(row.data);
     if (typeof data.baseUrl !== "string" || !/^https?:\/\/inference\.freepi\.ai\b/i.test(data.baseUrl.trim())) continue;
+    delete data.baseUrl;
+    db.run("UPDATE provider_connections SET data = ?, updated_at = ? WHERE id = ?", [
+      JSON.stringify(data),
+      Date.now(),
+      row.id,
+    ]);
+  }
+}
+
+// Pasted Free-Pi keys are inference credentials. Rows created before the
+// preset learned the inference host froze the account host into data; drop it
+// so the inference default applies again. Proxies on other hosts stay put.
+function moveFreePiApiKeysToInferenceHost(db: Database) {
+  const account = FREEPI_ORIGIN.toLowerCase();
+  const rows = db
+    .query("SELECT id, data FROM provider_connections WHERE provider = 'free-pi'")
+    .all() as { id: string; data: string }[];
+  for (const row of rows) {
+    const data = parseJson(row.data);
+    if (data.importedFrom === "free-pi" || typeof data.baseUrl !== "string") continue;
+    const base = normalizeBase(data.baseUrl.trim()).toLowerCase();
+    if (base !== account && !base.startsWith(`${account}/`)) continue;
     delete data.baseUrl;
     db.run("UPDATE provider_connections SET data = ?, updated_at = ? WHERE id = ?", [
       JSON.stringify(data),
@@ -442,6 +464,11 @@ const MIGRATIONS: Migration[] = [
     key: "011-freepi-base-url",
     sql: "",
     run: clearLegacyFreePiBaseUrl,
+  },
+  {
+    key: "012-freepi-apikey-base",
+    sql: "",
+    run: moveFreePiApiKeysToInferenceHost,
   },
 ];
 

@@ -5,7 +5,7 @@ import { Hono } from "hono";
 import { db } from "./db";
 import { requireSession } from "./auth";
 import { decryptSecret, encryptSecret } from "./crypto";
-import { getProvider, isExecutable } from "./providers/registry";
+import { FREEPI_ORIGIN, getProvider, isExecutable } from "./providers/registry";
 import { ensureFreshToken } from "./oauth";
 import { baseUrlError, originOf } from "./baseUrl";
 import { connPrefix, type ConnRow } from "./router";
@@ -210,6 +210,21 @@ async function probe(row: ConnRow): Promise<ProbeResult> {
   if (row.auth_type === "oauth" && def.format === "anthropic") delete headers["x-api-key"];
 
   try {
+    // Pasted Free-Pi keys are inference API keys: validate them OpenAI-style on
+    // the inference host. /me and /client-version belong to imported CLI tokens.
+    if (def.id === "free-pi" && data.importedFrom !== "free-pi") {
+      const { res, json, text } = await fetchJson(`${base}/models`, { accept: "application/json", ...authHeaders });
+      if (!res.ok) return { ok: false, status: res.status, message: (json?.error?.message ?? json?.error ?? text).toString().slice(0, 200) || `HTTP ${res.status}` };
+      return { ok: true, status: res.status, models: (json?.data ?? []).map((model: any) => String(model.id ?? "")).filter(Boolean) };
+    }
+    // The Free-Pi catalog is public, so validate an imported CLI token against
+    // the authenticated account endpoint before syncing its model list.
+    if (def.id === "free-pi") {
+      const { res, json, text } = await fetchJson(`${FREEPI_ORIGIN}/me`, headers);
+      if (!res.ok) {
+        return { ok: false, status: res.status, message: (json?.error?.message ?? json?.message ?? text).slice(0, 200) || `HTTP ${res.status}` };
+      }
+    }
     if (def.modelsUrl) {
       const { res, json, text } = await fetchJson(def.modelsUrl, headers);
       if (!res.ok) return { ok: false, status: res.status, message: (json?.error?.message ?? text).slice(0, 200) || `HTTP ${res.status}` };

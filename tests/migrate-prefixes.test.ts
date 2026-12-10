@@ -94,5 +94,22 @@ check("migration is recorded once applied", !!rerun);
 runMigrations(db);
 check("re-running migrations is a no-op", dataOf("conn-a").prefix === "vendor-a");
 
+// Free-Pi pasted inference keys froze the account host; migration 012 drops
+// that base so the inference default applies, while imports and proxies stay.
+db.run("DELETE FROM schema_migrations WHERE key = '012-freepi-apikey-base'");
+const insertFreePi = (id: string, data: Record<string, unknown>) =>
+  db.run(
+    `INSERT INTO provider_connections (id, provider, auth_type, name, priority, is_active, test_status, data, created_at, updated_at)
+     VALUES (?, 'free-pi', 'apikey', ?, 100, 1, 'ok', ?, ?, ?)`,
+    [id, id, JSON.stringify(data), now, now]
+  );
+insertFreePi("fp-pasted", { baseUrl: "https://api.freepi.ai/v1", apiKeyEnc: "enc" });
+insertFreePi("fp-proxy", { baseUrl: "https://proxy.example/v1", apiKeyEnc: "enc" });
+insertFreePi("fp-imported", { baseUrl: "https://api.freepi.ai/v1", apiKeyEnc: "enc", importedFrom: "free-pi" });
+runMigrations(db);
+check("pasted free-pi rows drop the account host base", dataOf("fp-pasted").baseUrl === undefined, dataOf("fp-pasted"));
+check("proxied free-pi rows keep their base", dataOf("fp-proxy").baseUrl === "https://proxy.example/v1", dataOf("fp-proxy"));
+check("imported free-pi rows keep their stored base", dataOf("fp-imported").baseUrl === "https://api.freepi.ai/v1", dataOf("fp-imported"));
+
 db.close();
 console.log("migrate-prefixes PASS");

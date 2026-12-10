@@ -116,8 +116,10 @@ try {
         "PROVIDER_FREE-PI_QUOTA_URL": `${MOCK_BASE}/free-pi/me`,
         PROVIDER_OPENROUTER_QUOTA_URL: `${MOCK_BASE}/openrouter/key`,
         IMPORT_ROOT: resolve("./tests/fixtures/cli-home"),
-        // Free-Pi serves account, catalog and chat from one origin.
+        // Free-Pi serves account, catalog and CLI chat from one origin; pasted
+        // inference keys use the inference host (the mock here).
         FREEPI_BASE_URL: MOCK_BASE,
+        FREEPI_INFERENCE_BASE_URL: `${MOCK_BASE}/v1`,
       },
       stdout: "inherit",
       stderr: "inherit",

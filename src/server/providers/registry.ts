@@ -55,15 +55,15 @@ const CLAUDE_BETA =
 const RISK =
   "Subscription OAuth may violate the provider's terms; connect only accounts you own and accept the risk.";
 
-// Free-Pi serves account, catalog and inference from one origin: /me and
-// /client-version answer account and catalog calls, chat lives under /v1.
+// Free-Pi has two credential types on two hosts. The CLI account token lives on
+// the account origin (/me, public /client-version catalog, /v1 chat). Inference
+// API keys pasted in the dashboard live on inference.freepi.ai instead; the
+// account host rejects them with 401 "invalid or expired token".
 export const FREEPI_ORIGIN = (process.env.FREEPI_BASE_URL || "https://api.freepi.ai")
   .replace(/\/+$/, "")
   .replace(/\/v1$/, "");
-// The CLI token is only accepted on this origin; inference.freepi.ai rejects it
-// with 401 "Invalid API key". FREEPI_INFERENCE_BASE_URL still overrides it.
 export const FREEPI_INFERENCE_BASE_URL = (
-  process.env.FREEPI_INFERENCE_BASE_URL || `${FREEPI_ORIGIN}/v1`
+  process.env.FREEPI_INFERENCE_BASE_URL || "https://inference.freepi.ai/v1"
 )
   .replace(/\/+$/, "")
   .replace(/\/v1$/, "") + "/v1";
@@ -355,7 +355,7 @@ export const PROVIDERS: ProviderDef[] = [
       "x-session-id": FREEPI_SESSION_ID,
     },
     models: [],
-    riskNote: "Free-Pi keeps one shared CLI token on this machine; import only an account you own.",
+    riskNote: "Use an inference API key here; import a Free-Pi CLI account token from CLI tools.",
   },
   {
     id: "openrouter",

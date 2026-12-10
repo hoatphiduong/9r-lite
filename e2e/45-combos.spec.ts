@@ -39,8 +39,8 @@ test.describe("S06 combo model picker", () => {
 
     // Testing the connection vouches for its live model list.
     await page.goto("/dashboard/providers");
-    await page.locator('section[aria-label="Picker mock connections"]').getByRole("button").click();
-    await page.locator('section[aria-label="Picker mock duplicate connections"]').getByRole("button").click();
+    await page.locator('section[aria-label="Picker mock connections"]').getByRole("button", { name: "Picker mock 1", exact: true }).click();
+    await page.locator('section[aria-label="Picker mock duplicate connections"]').getByRole("button", { name: "Picker mock duplicate 1", exact: true }).click();
     const row = page.locator("li", { has: page.getByText("Picker mock", { exact: true }) });
     await row.getByRole("button", { name: "Test", exact: true }).click();
     await expect(row.getByText("Connected", { exact: true })).toBeVisible();
@@ -162,6 +162,7 @@ test.describe("S06 combo model picker", () => {
       const comboName = `fold-picker-${stamp}`;
       await form.getByLabel("Name", { exact: true }).fill(comboName);
       await form.getByRole("button", { name: "Create combo", exact: true }).click();
+      await expect(form).toBeHidden();
 
       const comboList = await page.request.get("/api/combos");
       const saved = ((await comboList.json()).items ?? []).find((item: { name: string }) => item.name === comboName);

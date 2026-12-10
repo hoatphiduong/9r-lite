@@ -2214,6 +2214,53 @@ check("node created", node.status === 201, node.data);
   check("free-pi connection can be removed", removed.status === 200, removed.status);
 }
 
+// ------------------------------------------------- Free-Pi pasted inference keys
+{
+  // Keys pasted through the provider preset are inference credentials: the
+  // probe uses the OpenAI-style /models on the inference host, and chat runs
+  // there without the CLI client headers.
+  const preset = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ provider: "free-pi", apiKey: "test-key" }),
+  });
+  const presetId = preset.data?.item?.id ?? "";
+  check(
+    "free-pi preset stores the key at the inference endpoint",
+    preset.status === 201 &&
+      preset.data?.item?.provider === "free-pi" &&
+      preset.data?.item?.baseUrl === `${MOCK_BASE}/v1`,
+    preset.data?.item
+  );
+  const presetTest = await json(`/api/connections/${presetId}/test`, { method: "POST", cookie });
+  check(
+    "free-pi preset test validates the key against inference /models",
+    presetTest.status === 200 && (presetTest.data?.models ?? []).includes("mock-1"),
+    presetTest.data
+  );
+  const presetChat = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "free-pi/mock-1", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "free-pi preset chat reaches the inference host without CLI headers",
+    presetChat.status === 200 && presetChat.data?.choices?.[0]?.message?.content === "pong",
+    presetChat.data
+  );
+
+  const dead = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ provider: "free-pi", apiKey: "dead-key" }),
+  });
+  const deadId = dead.data?.item?.id ?? "";
+  const deadTest = await json(`/api/connections/${deadId}/test`, { method: "POST", cookie });
+  check("free-pi test rejects a dead inference key", deadTest.status === 502, deadTest.data);
+  await json(`/api/connections/${deadId}`, { method: "DELETE", cookie });
+  await json(`/api/connections/${presetId}`, { method: "DELETE", cookie });
+}
+
 // ---------------------------------------------------------------- M1: backup + import round trip
 {
   const backup = await fetch(`${BASE}/api/settings/db/backup`, {

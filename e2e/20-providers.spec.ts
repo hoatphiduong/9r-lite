@@ -226,7 +226,7 @@ test.describe("S05 providers and F06 add connection", () => {
     await expect(add).toBeHidden();
 
     const section = page.locator('section[aria-label="Rotate key mock connections"]');
-    await section.getByRole("button").click();
+    await section.getByRole("button", { name: "Rotate key mock 1", exact: true }).click();
     const row = page.locator("li", { has: page.getByText("Rotate key mock", { exact: true }) });
     await row.getByRole("button", { name: "Test", exact: true }).click();
     await expect(row.getByText("Error", { exact: true })).toBeVisible();
@@ -266,6 +266,38 @@ test.describe("S05 providers and F06 add connection", () => {
         await page.request.delete(`/api/connections/${conn.id}`);
       }
     }
+  });
+
+  test("S05-H9 add more keys to an endpoint group", async ({ page }) => {
+    const w = watchPage(page);
+    const name = `Grow keys ${Date.now()}`;
+    const res = await page.request.post("/api/connections", { data: { name, baseUrl: MOCK_BASE, prefix: "ui", apiKey: TEST_KEY } });
+    expect(res.status()).toBe(201);
+    try {
+      await page.goto("/dashboard/providers");
+      const group = page.getByRole("button", { name: `${name} 1`, exact: true });
+      await group.click();
+      await page.getByRole("button", { name: `Add keys to ${name}`, exact: true }).click();
+      const dialog = page.getByRole("dialog", { name: "Add OpenAI-compatible connection" });
+      // The dialog opens prefilled with the endpoint identity, so the extra key
+      // lands in the same group instead of a new endpoint.
+      await expect(dialog.getByLabel("Name", { exact: true })).toHaveValue(name);
+      await expect(dialog.getByLabel("Base URL", { exact: true })).toHaveValue(MOCK_BASE);
+      await expect(dialog.getByLabel("Prefix", { exact: true })).toHaveValue("ui");
+      await dialog.getByLabel("API keys", { exact: true }).fill(TEST_KEY);
+      await dialog.getByRole("button", { name: "Add connection", exact: true }).click();
+      await expect(page.getByText("Connection added.")).toBeVisible();
+      const grown = page.getByRole("button", { name: `${name} 2`, exact: true });
+      await expect(grown).toHaveAttribute("aria-expanded", "true");
+      const section = page.locator(`section[aria-label="${name} connections"]`);
+      await expect(section.locator("li")).toHaveCount(2);
+    } finally {
+      const list = await page.request.get("/api/connections");
+      for (const conn of ((await list.json()).items ?? []) as { id: string; name: string | null }[]) {
+        if (conn.name === name) await page.request.delete(`/api/connections/${conn.id}`);
+      }
+    }
+    await w.expectClean();
   });
 
   test("S05-H8 copy selected provider keys to the clipboard", async ({ page, context }) => {

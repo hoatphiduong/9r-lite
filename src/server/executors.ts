@@ -1,6 +1,6 @@
 // Upstream executors: turn a (connection, target) into a signed HTTP request.
 
-import { getProvider, type WireFormat } from "./providers/registry";
+import { FREEPI_ORIGIN, getProvider, type WireFormat } from "./providers/registry";
 import { decryptSecret } from "./crypto";
 import { ensureFreshToken } from "./oauth";
 import { nodeFor, type ConnRow } from "./router";
@@ -64,6 +64,22 @@ export async function buildExec(
 
   const def = getProvider(target.provider);
   if (!def) throw new Error(`Unknown provider “${target.provider}”.`);
+  const data = dataOf(conn);
+  const importedFreePi = def.id === "free-pi" && data.importedFrom === "free-pi";
+  if (def.id === "free-pi" && !importedFreePi) {
+    const key = data.apiKeyEnc ? decryptSecret(data.apiKeyEnc) : "";
+    const base = String(data.baseUrl || def.baseUrl).replace(/\/+$/, "");
+    headers.authorization = `Bearer ${key}`;
+    return {
+      provider: def.id,
+      format: "openai",
+      model: target.model,
+      url: `${base}/chat/completions`,
+      headers,
+      connectionId: conn.id,
+      label: conn.name ?? def.label,
+    };
+  }
   for (const [k, v] of Object.entries(def.headers ?? {})) headers[k] = v;
 
   let token: string;
@@ -71,12 +87,11 @@ export async function buildExec(
   if (conn.auth_type === "oauth") {
     token = await ensureFreshToken(conn);
   } else {
-    const data = dataOf(conn);
     if (!data.apiKeyEnc) throw new Error("Connection has no API key; re-create it.");
     token = decryptSecret(data.apiKeyEnc);
     customBase = String(data.baseUrl ?? "").replace(/\/+$/, "");
   }
-  const base = customBase || def.baseUrl.replace(/\/+$/, "");
+  const base = importedFreePi ? `${FREEPI_ORIGIN}/v1` : customBase || def.baseUrl.replace(/\/+$/, "");
 
   if (def.format === "codex") {
     const data = dataOf(conn);

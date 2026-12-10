@@ -239,6 +239,21 @@ export default function Providers() {
     setKeyOpen(true);
   };
 
+  const openAddKeys = (group: { label: string; items: ConnectionItem[] }) => {
+    const first = group.items[0];
+    setEditingConnection(null);
+    setForm({
+      provider: "openai-compatible",
+      label: first.providerLabel,
+      name: group.label,
+      baseUrl: first.baseUrl,
+      prefix: first.prefix ?? "",
+      apiKey: "",
+    });
+    setFormError(null);
+    setKeyOpen(true);
+  };
+
   const openEditForm = (conn: ConnectionItem) => {
     setEditingConnection(conn);
     setForm({
@@ -604,28 +619,36 @@ export default function Providers() {
               )}
               {groups.map((group) => {
                 const isExpanded = !!expandedGroups[group.key];
+                const isEndpoint = group.items[0]?.provider === "openai-compatible";
                 return (
                   <section key={group.key} aria-label={`${group.label} connections`}>
-                    <button
-                      type="button"
-                      aria-expanded={isExpanded}
-                      onClick={() => toggleGroup(group.key)}
-                      className={cx(
-                        "flex w-full items-center gap-2 rounded-md px-2 py-2 text-left",
-                        "transition-colors duration-100 ease-product hover:bg-surface-2",
-                        FOCUS
-                      )}
-                    >
-                      <ChevronDown
-                        aria-hidden="true"
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        aria-expanded={isExpanded}
+                        onClick={() => toggleGroup(group.key)}
                         className={cx(
-                          "size-4 shrink-0 text-text-muted transition-transform duration-100 ease-product",
-                          !isExpanded && "-rotate-90"
+                          "flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-2 text-left",
+                          "transition-colors duration-100 ease-product hover:bg-surface-2",
+                          FOCUS
                         )}
-                      />
-                      <span className="text-sm font-semibold text-text">{group.label}</span>
-                      <Badge tone="neutral">{group.items.length}</Badge>
-                    </button>
+                      >
+                        <ChevronDown
+                          aria-hidden="true"
+                          className={cx(
+                            "size-4 shrink-0 text-text-muted transition-transform duration-100 ease-product",
+                            !isExpanded && "-rotate-90"
+                          )}
+                        />
+                        <span className="text-sm font-semibold text-text">{group.label}</span>
+                        <Badge tone="neutral">{group.items.length}</Badge>
+                      </button>
+                      {isEndpoint && (
+                        <IconButton label={`Add keys to ${group.label}`} onClick={() => openAddKeys(group)}>
+                          <Plus className="size-4" />
+                        </IconButton>
+                      )}
+                    </div>
                     {isExpanded && (
                       <ul className="divide-y divide-border border-t border-border">
                         {group.items.map((conn) => (
