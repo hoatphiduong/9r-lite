@@ -680,7 +680,11 @@ export const MODEL_PRICING: Record<string, Price> = {
   "gemini-4-argon": M(1_500_000, 7_500_000, 75_000),
   "gemini-4-carbon": M(1_500_000, 7_500_000, 75_000),
   "deepseek-chat": M(270_000, 1_100_000, 70_000),
+  "deepseek-v4.1-flash": M(270_000, 1_100_000, 70_000),
+  "deepseek-v4-1-flash": M(270_000, 1_100_000, 70_000),
   "deepseek-reasoner": M(550_000, 2_190_000, 140_000),
+  "MiniMax-M4": M(300_000, 1_200_000, 30_000),
+  "minimax-m4": M(300_000, 1_200_000, 30_000),
 };
 
 const PATTERN_PRICING: { re: RegExp; price: Price }[] = [
@@ -696,7 +700,13 @@ const PATTERN_PRICING: { re: RegExp; price: Price }[] = [
 export function basePricing(model: string): Price {
   const exact = MODEL_PRICING[model];
   if (exact) return exact;
-  const bare = model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
+  // Upstreams list the same model with route prefixes, date stamps and a
+  // ":free" suffix (deepseek/deepseek-v4.1-flash-1017-free), so normalize to
+  // the price-table id before lookup.
+  const bare = (model.includes("/") ? model.slice(model.indexOf("/") + 1) : model)
+    .replace(/:free$/i, "")
+    .replace(/-free$/i, "")
+    .replace(/-\d{4,6}$/, "");
   const bareExact = MODEL_PRICING[bare];
   if (bareExact) return bareExact;
   for (const p of PATTERN_PRICING) if (p.re.test(bare)) return p.price;

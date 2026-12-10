@@ -52,6 +52,7 @@ try {
   for (const unitFile of [
     "tests/unit-translate.ts",
     "tests/unit-key-export.ts",
+    "tests/unit-pricing.ts",
     "tests/compression.test.ts",
     "tests/update-check.test.ts",
     "tests/migrate-prefixes.test.ts",

@@ -67,6 +67,34 @@ usageRoutes.use("*", requireSession);
 const summaryCache = new Map<string, { at: number; body: Record<string, unknown> }>();
 const SUMMARY_TTL_MS = 5000;
 
+// Compatible endpoints log the bare upstream model, but the public name always
+// carries the endpoint prefix (ui/mock-1). Join the connection to show the same
+// identity the gateway exposes.
+const COMPAT_MODEL_STATS = `SELECT h.provider, h.model, COUNT(*) AS requests,
+        SUM(h.prompt_tokens) AS prompt, SUM(h.completion_tokens) AS completion, SUM(h.cost_micro) AS cost,
+        MAX(pc.data) AS conn_data
+   FROM usage_history h
+   LEFT JOIN provider_connections pc ON pc.id = h.connection_id
+  WHERE h.ts >= ? AND h.model IS NOT NULL
+  GROUP BY h.provider, h.model, CASE WHEN h.provider = 'openai-compatible' THEN h.connection_id END
+  ORDER BY requests DESC LIMIT 10`;
+
+function prefixOfConnData(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const prefix = JSON.parse(raw).prefix;
+    return typeof prefix === "string" && prefix ? prefix : null;
+  } catch {
+    return null;
+  }
+}
+
+function displayModel(provider: string, model: string, connData: unknown): string {
+  if (provider !== "openai-compatible" || model.includes("/")) return model;
+  const prefix = prefixOfConnData(connData);
+  return prefix ? `${prefix}/${model}` : model;
+}
+
 usageRoutes.get("/summary", (c) => {
   const range = c.req.query("range") ?? "24h";
   const cached = summaryCache.get(range);
@@ -81,14 +109,26 @@ usageRoutes.get("/summary", (c) => {
         GROUP BY provider ORDER BY requests DESC`
     )
     .all(start) as Record<string, unknown>[];
-  const byModel = db
-    .query(
-      `SELECT provider, model, COUNT(*) AS requests, SUM(prompt_tokens) AS prompt,
-              SUM(completion_tokens) AS completion, SUM(cost_micro) AS cost
-         FROM usage_history WHERE ts >= ? AND model IS NOT NULL
-        GROUP BY provider, model ORDER BY requests DESC LIMIT 10`
-    )
-    .all(start) as Record<string, unknown>[];
+  const byModelRaw = db.query(COMPAT_MODEL_STATS).all(start) as Record<string, any>[];
+  // Rows split per connection (one endpoint each); fold them back by the model
+  // name the client used so the table stays one line per visible model id.
+  const grouped = new Map<string, Record<string, unknown>>();
+  for (const row of byModelRaw) {
+    const model = displayModel(String(row.provider), String(row.model), row.conn_data);
+    const key = `${row.provider}|${model}`;
+    const target = grouped.get(key);
+    if (target) {
+      target.requests = Number(target.requests) + Number(row.requests);
+      target.prompt = Number(target.prompt) + Number(row.prompt);
+      target.completion = Number(target.completion) + Number(row.completion);
+      target.cost = Number(target.cost) + Number(row.cost);
+    } else {
+      grouped.set(key, { provider: row.provider, model, requests: row.requests, prompt: row.prompt, completion: row.completion, cost: row.cost });
+    }
+  }
+  const byModel = [...grouped.values()]
+    .sort((a, b) => Number(b.requests) - Number(a.requests))
+    .slice(0, 10);
   const byDay = db
     .query(
       `SELECT date(ts / 1000, 'unixepoch') AS day,
@@ -183,14 +223,19 @@ usageRoutes.get("/history", (c) => {
     params.push(provider);
   }
   if (model) {
+    // Compatible rows store the bare upstream id; accept the visible
+    // prefix/model name too so filtering from the Top models table works.
+    const slash = model.indexOf("/");
+    const bare = slash > 0 ? model.slice(slash + 1) : model;
     clauses.push("model = ?");
-    params.push(model);
+    params.push(bare);
   }
   params.push(limit);
   const rows = db
     .query(
       `SELECT id, ts, provider, model, connection_id, endpoint, prompt_tokens, completion_tokens,
-              cached_tokens, cost_micro, status, meta
+              cached_tokens, cost_micro, status, meta,
+              (SELECT data FROM provider_connections pc WHERE pc.id = usage_history.connection_id) AS conn_data
          FROM usage_history WHERE ${clauses.join(" AND ")} ORDER BY ts DESC, id DESC LIMIT ?`
     )
     .all(...(params as any[])) as Record<string, any>[];
@@ -199,7 +244,8 @@ usageRoutes.get("/history", (c) => {
       id: r.id,
       ts: r.ts,
       provider: r.provider,
-      model: r.model,
+      model: displayModel(String(r.provider), String(r.model ?? ""), r.conn_data),
+      rawModel: r.model,
       connectionId: r.connection_id,
       endpoint: r.endpoint,
       promptTokens: r.prompt_tokens,

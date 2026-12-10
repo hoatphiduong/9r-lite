@@ -1274,6 +1274,21 @@ let codexChats = 0;
     routes?.totalRequests === summary.data?.totals?.requests,
     { routes: routes?.totalRequests, totals: summary.data?.totals?.requests }
   );
+  const compatibleTop = (summary.data?.byModel ?? []).find((m: any) => m.provider === "openai-compatible");
+  check(
+    "top models show the endpoint prefix for compatible rows",
+    !!compatibleTop && String(compatibleTop.model).startsWith("e2e/"),
+    summary.data?.byModel
+  );
+  const history = await json("/api/usage/history?limit=50", { cookie });
+  const compatibleHistory = (history.data?.items ?? []).find(
+    (h: any) => h.provider === "openai-compatible" && h.rawModel === "mock-1"
+  );
+  check(
+    "usage history shows the prefixed model with the bare upstream id kept",
+    !!compatibleHistory && compatibleHistory.model === "e2e/mock-1",
+    compatibleHistory
+  );
 }
 
 // ---------------------------------------------------------------- M3: sticky account rotation
