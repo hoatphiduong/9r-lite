@@ -22,6 +22,7 @@ import {
 } from "../components/ui";
 
 const RANGES = [
+  { id: "today", label: "Today" },
   { id: "24h", label: "24 hours" },
   { id: "7d", label: "7 days" },
   { id: "30d", label: "30 days" },
@@ -39,7 +40,7 @@ function Kpi({ label, value, sub }: { label: string; value: string; sub: string 
 }
 
 export default function Usage() {
-  const [range, setRange] = useState<(typeof RANGES)[number]["id"]>("24h");
+  const [range, setRange] = useState<(typeof RANGES)[number]["id"]>("today");
   const [summary, setSummary] = useState<UsageSummary | null>(null);
   const [recent, setRecent] = useState<UsageHistoryItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -51,8 +52,10 @@ export default function Usage() {
     if (!quiet) setLoading(true);
     if (!quiet) setError(null);
     try {
+      const query =
+        range === "today" ? `range=today&tz=${new Date().getTimezoneOffset()}` : `range=${range}`;
       const [summaryRes, recentRes] = await Promise.all([
-        api<UsageSummary>(`/api/usage/summary?range=${range}`),
+        api<UsageSummary>(`/api/usage/summary?${query}`),
         api<{ items: UsageHistoryItem[] }>("/api/logs/recent?limit=15"),
       ]);
       setSummary(summaryRes);

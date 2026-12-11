@@ -16,10 +16,13 @@ const RANGE_MS: Record<string, number | null> = {
   today: null,
 };
 
-function rangeStart(range: string): number {
+// getTimezoneOffset() is UTC − local in minutes (Vietnam: −420), so shift by it
+// to find the dashboard viewer's local midnight instead of the server's UTC one.
+function rangeStart(range: string, todayTz = 0): number {
   if (range === "today") {
-    const d = new Date();
-    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    const offsetMs = Math.trunc(todayTz) * 60_000;
+    const localStart = Math.floor((Date.now() - offsetMs) / 86_400_000) * 86_400_000;
+    return localStart + offsetMs;
   }
   const span = RANGE_MS[range];
   if (span === null || span === undefined) return 0;
@@ -97,9 +100,12 @@ function displayModel(provider: string, model: string, connData: unknown): strin
 
 usageRoutes.get("/summary", (c) => {
   const range = c.req.query("range") ?? "24h";
-  const cached = summaryCache.get(range);
+  const tzRaw = Number(c.req.query("tz") ?? "0");
+  const tz = Number.isFinite(tzRaw) && Math.abs(tzRaw) <= 14 * 60 ? Math.trunc(tzRaw) : 0;
+  const cacheKey = range === "today" ? `today:${tz}` : range;
+  const cached = summaryCache.get(cacheKey);
   if (cached && Date.now() - cached.at < SUMMARY_TTL_MS) return c.json(cached.body);
-  const start = rangeStart(range);
+  const start = rangeStart(range, tz);
   const totals = totalsFor(start);
   const byProvider = db
     .query(
@@ -140,7 +146,7 @@ usageRoutes.get("/summary", (c) => {
     .all(Date.now() - 13 * 86_400_000) as Record<string, unknown>[];
   const routes = routesFor(start);
   const body = { range, totals, routes, byProvider, byModel, byDay };
-  summaryCache.set(range, { at: Date.now(), body });
+  summaryCache.set(cacheKey, { at: Date.now(), body });
   return c.json(body);
 });
 

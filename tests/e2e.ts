@@ -1371,6 +1371,15 @@ let codexChats = 0;
     !!compatibleHistory && compatibleHistory.model === "e2e/mock-1",
     compatibleHistory
   );
+  const today = await json("/api/usage/summary?range=today&tz=-420", { cookie });
+  check(
+    "usage today range counts requests from the viewer's local day",
+    today.status === 200 &&
+      today.data?.range === "today" &&
+      Number(today.data?.totals?.requests) > 0 &&
+      Number(today.data?.totals?.requests) <= Number(summary.data?.totals?.requests),
+    { today: today.data?.totals, last24h: summary.data?.totals }
+  );
 }
 
 // ---------------------------------------------------------------- M3: sticky account rotation
