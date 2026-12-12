@@ -481,7 +481,10 @@ const QUOTA_EXHAUSTION_PATTERNS = [
   /\b(?:no|without) (?:available )?(?:credits?|quota)\b/i,
   /\bno (?:available )?resource packages?\b/i,
   /\bresource packages?\b[\s\S]{0,80}\b(?:exhausted|depleted|insufficient|not available|used up)\b/i,
-  /\b(?:daily|weekly|monthly) (?:limit|quota)\b/i,
+  /\b(?:daily|weekly|monthly) (?:limit|quota|cap)\b/i,
+  // Free-Pi: "Per-user daily cap of $5.00 reached; resets at UTC midnight".
+  /\bcap (?:of \$?[\d.,]+ )?(?:has been |was )?(?:reached|hit)\b/i,
+  /\bresets? (?:at|around) (?:utc )?midnight\b/i,
   /\busage limit\b/i,
   /\binsufficient (?:credits?|funds|balance)\b/i,
   /credit balance is (?:too low|insufficient)/i,

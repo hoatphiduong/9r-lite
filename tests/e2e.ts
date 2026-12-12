@@ -415,6 +415,11 @@ check("aborted stream recorded", abortedRow?.status === "aborted", abortedRow);
     cookie,
     body: JSON.stringify({ name: "E2E rate limited upstream", baseUrl: `${MOCK_BASE}/rate/v1`, apiKey: "test-key", prefix: "e2e-rate" }),
   });
+  const capConn = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "E2E daily cap upstream", baseUrl: `${MOCK_BASE}/cap/v1`, apiKey: "test-key", prefix: "e2e-cap" }),
+  });
   const send = () =>
     json("/v1/chat/completions", {
       method: "POST",
@@ -483,7 +488,19 @@ check("aborted stream recorded", abortedRow?.status === "aborted", abortedRow);
   );
   await setPriority(quotaConn.data.item.id, 999);
 
-  for (const item of [hangConn, quotaConn, rateConn]) {
+  await setPriority(capConn.data.item.id, 1);
+  const capBefore = Date.now();
+  const capLimited = await send();
+  const capUntil = await cooldownOf(capConn.data.item.id);
+  const expectedCapUntil = Math.max(capBefore + 3_600_000, (Math.floor(capBefore / dayMs) + 1) * dayMs);
+  check(
+    "a daily-cap message parks the key until UTC midnight",
+    capLimited.status === 200 && typeof capUntil === "number" && Math.abs(capUntil - expectedCapUntil) < 10_000,
+    { status: capLimited.status, capUntil, expectedCapUntil }
+  );
+  await setPriority(capConn.data.item.id, 999);
+
+  for (const item of [hangConn, quotaConn, rateConn, capConn]) {
     if (item.data?.item?.id) await json(`/api/connections/${item.data.item.id}`, { method: "DELETE", cookie });
   }
 }

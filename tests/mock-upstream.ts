@@ -153,6 +153,12 @@ Bun.serve({
     if (url.pathname === "/quota/v1/chat/completions" && req.method === "POST") {
       return Response.json({ error: { message: "insufficient_quota: exceeded your current quota" } }, { status: 429 });
     }
+    if (url.pathname === "/cap/v1/chat/completions" && req.method === "POST") {
+      return Response.json(
+        { error: { message: "Per-user daily cap of $5.00 reached; resets at UTC midnight" } },
+        { status: 429 }
+      );
+    }
     if (url.pathname === "/rate/v1/chat/completions" && req.method === "POST") {
       return Response.json(
         { error: { message: "Too many requests; please retry shortly." } },
