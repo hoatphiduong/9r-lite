@@ -133,9 +133,10 @@ Bun.serve({
     if (req.method === "POST" && url.pathname.endsWith("/v1/chat/completions")) mockStats.chatRequests += 1;
 
     const vendorModelsPath = /^\/vendor-[a-z0-9-]+\/v1\/models$/.test(url.pathname);
+    const scopedModelsPath = /^\/[a-z0-9-]+\/v1\/models$/.test(url.pathname);
     const freePiToken = req.headers.get("authorization");
     const freePiTokenOk = freePiToken === "Bearer fixture-frepi-token" || freePiToken === "Bearer fixture-frepi-token-v2";
-    if (req.method === "GET" && (url.pathname === "/v1/models" || vendorModelsPath)) {
+    if (req.method === "GET" && (url.pathname === "/v1/models" || vendorModelsPath || scopedModelsPath)) {
       if (!bearerOk && !apiKeyOk) return Response.json({ error: "invalid key" }, { status: 401 });
       const data = [
         { id: "mock-1", object: "model" },

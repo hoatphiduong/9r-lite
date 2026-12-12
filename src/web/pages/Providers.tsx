@@ -8,6 +8,7 @@ import {
   ApiError,
   ConnectionItem,
   formatDate,
+  formatDateTime,
   ImportScanItem,
   NodeItem,
   OAuthStart,
@@ -704,7 +705,7 @@ export default function Providers() {
                                     ? ` · ${conn.syncedModels} model${conn.syncedModels === 1 ? "" : "s"} synced`
                                     : ""}
                                   {conn.rateLimitedUntil && conn.rateLimitedUntil > Date.now()
-                                    ? ` · cooling until ${new Date(conn.rateLimitedUntil).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`
+                                    ? ` · cooling until ${formatDateTime(conn.rateLimitedUntil)}`
                                     : ""}
                                 </p>
                                 {conn.lastError && <p className="mt-1 max-w-xl truncate text-xs text-danger">{conn.lastError}</p>}

@@ -463,7 +463,15 @@ export function shouldFallback(status: number): boolean {
 }
 
 export const TRANSPORT_COOLDOWN_MS = 30_000;
-const QUOTA_EXHAUSTION_COOLDOWN_MS = 60 * 60_000;
+export const QUOTA_EXHAUSTION_COOLDOWN_MS = 60 * 60_000;
+const DAY_MS = 86_400_000;
+
+// Exhausted keys are effectively gone for the provider's day window, so
+// retrying them every hour (or every request) only adds latency. Parking until
+// the next UTC midnight keeps routing off them until the day rolls over.
+function untilUtcMidnight(now: number): number {
+  return (Math.floor(now / DAY_MS) + 1) * DAY_MS - now;
+}
 
 const QUOTA_EXHAUSTION_PATTERNS = [
   /insufficient[_\s-]?quota/i,
@@ -473,6 +481,10 @@ const QUOTA_EXHAUSTION_PATTERNS = [
   /\b(?:no|without) (?:available )?(?:credits?|quota)\b/i,
   /\bno (?:available )?resource packages?\b/i,
   /\bresource packages?\b[\s\S]{0,80}\b(?:exhausted|depleted|insufficient|not available|used up)\b/i,
+  /\b(?:daily|weekly|monthly) (?:limit|quota)\b/i,
+  /\busage limit\b/i,
+  /\binsufficient (?:credits?|funds|balance)\b/i,
+  /credit balance is (?:too low|insufficient)/i,
   /余额不足/,
   /额度已用尽/,
   /免费额度已用完/,
@@ -487,8 +499,12 @@ export function isExplicitQuotaExhaustion(status: number, text: unknown): boolea
   return QUOTA_EXHAUSTION_PATTERNS.some((pattern) => pattern.test(body));
 }
 
-export function cooldownFor(status: number, retryAfterHeader?: string | null, body?: string | null): number {
-  if (isExplicitQuotaExhaustion(status, body)) return QUOTA_EXHAUSTION_COOLDOWN_MS;
+export function cooldownFor(status: number, retryAfterHeader?: string | null, body?: string | null, now = Date.now()): number {
+  if (isExplicitQuotaExhaustion(status, body)) {
+    // Skip a quota-dead key for the rest of the UTC day. The hour floor keeps a
+    // key that dies just before midnight from bouncing straight back.
+    return Math.max(QUOTA_EXHAUSTION_COOLDOWN_MS, untilUtcMidnight(now));
+  }
   if (status === 429) {
     const retryAfter = retryAfterHeader?.trim();
     if (retryAfter && /^\d+(?:\.\d+)?$/.test(retryAfter)) {

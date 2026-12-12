@@ -449,12 +449,37 @@ check("aborted stream recorded", abortedRow?.status === "aborted", abortedRow);
   await setPriority(rateConn.data.item.id, 999);
 
   await setPriority(quotaConn.data.item.id, 1);
+  const quotaBefore = Date.now();
   const quotaLimited = await send();
   const quotaUntil = await cooldownOf(quotaConn.data.item.id);
+  const dayMs = 86_400_000;
+  const expectedQuotaUntil = Math.max(quotaBefore + 3_600_000, (Math.floor(quotaBefore / dayMs) + 1) * dayMs);
   check(
-    "explicit quota exhaustion gets the longer bounded cooldown",
-    quotaLimited.status === 200 && typeof quotaUntil === "number" && quotaUntil - Date.now() > 10 * 60_000,
-    { status: quotaLimited.status, quotaUntil }
+    "an exhausted key is parked until the day boundary, not retried hourly",
+    quotaLimited.status === 200 &&
+      typeof quotaUntil === "number" &&
+      Math.abs(quotaUntil - expectedQuotaUntil) < 10_000,
+    { status: quotaLimited.status, quotaUntil, expectedQuotaUntil }
+  );
+
+  const quotaRowBefore = db.query("SELECT COALESCE(MAX(id), 0) AS maxId FROM usage_history").get() as { maxId: number };
+  const afterPark = await send();
+  await Bun.sleep(200);
+  const quotaReprobes = db
+    .query("SELECT id FROM usage_history WHERE id > ? AND connection_id = ?")
+    .all(quotaRowBefore.maxId, quotaConn.data.item.id) as { id: number }[];
+  check(
+    "later requests skip the parked key without touching it",
+    afterPark.status === 200 && quotaReprobes.length === 0,
+    { status: afterPark.status, reprobes: quotaReprobes.length }
+  );
+
+  const probed = await json(`/api/connections/${quotaConn.data.item.id}/test`, { method: "POST", cookie });
+  const quotaCleared = await cooldownOf(quotaConn.data.item.id);
+  check(
+    "a passing test lifts the day-long park",
+    probed.status === 200 && probed.data?.ok === true && !quotaCleared,
+    { status: probed.status, cleared: quotaCleared }
   );
   await setPriority(quotaConn.data.item.id, 999);
 

@@ -8,7 +8,7 @@ import { decryptSecret, encryptSecret } from "./crypto";
 import { FREEPI_ORIGIN, getProvider, isExecutable } from "./providers/registry";
 import { ensureFreshToken } from "./oauth";
 import { baseUrlError, originOf } from "./baseUrl";
-import { connPrefix, type ConnRow } from "./router";
+import { clearCooldown, connPrefix, type ConnRow } from "./router";
 
 type ConnBody = {
   provider?: unknown;
@@ -589,6 +589,9 @@ connectionsRoutes.post("/:id/test", async (c) => {
   const row = db.query(`SELECT ${COLUMNS} FROM provider_connections WHERE id = ?`).get(id) as ConnRow | null;
   if (!row) return c.json({ error: "not_found" }, 404);
   const result = await probe(row);
+  // A passing probe is proof the key works again (quota topped up, window
+  // reset), so it also lifts a long skip-today park.
+  if (result.ok) clearCooldown(id);
   db.run(
     "UPDATE provider_connections SET test_status = ?, last_error = ?, updated_at = ? WHERE id = ?",
     [result.ok ? "ok" : "failed", result.ok ? null : result.message?.slice(0, 300) ?? "Probe failed.", Date.now(), id]
