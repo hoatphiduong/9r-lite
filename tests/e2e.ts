@@ -1437,6 +1437,90 @@ let codexChats = 0;
   await json(`/api/connections/${secondId}`, { method: "DELETE", cookie });
 }
 
+// ---------------------------------------------------------------- M3b: sequential key groups
+{
+  const dead = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "E2E seq A", baseUrl: `${MOCK_BASE}/seq/v1`, apiKey: "seq-dead-key", prefix: "seqe2e" }),
+  });
+  const live = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ name: "E2E seq B", baseUrl: `${MOCK_BASE}/seq/v1`, apiKey: "test-key", prefix: "seqe2e" }),
+  });
+  const deadId = dead.data?.item?.id ?? "";
+  const liveId = live.data?.item?.id ?? "";
+  check("sequential pair created", dead.status === 201 && live.status === 201 && !!deadId && !!liveId, { dead: dead.data, live: live.data });
+
+  const toggled = await json("/api/connections/sequential", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ ids: [deadId, liveId], sequential: true }),
+  });
+  const listAfter = await json("/api/connections", { cookie });
+  const deadRow = (listAfter.data?.items ?? []).find((item: any) => item.id === deadId);
+  const liveRow = (listAfter.data?.items ?? []).find((item: any) => item.id === liveId);
+  check(
+    "sequential toggle marks every key in the group",
+    toggled.status === 200 && toggled.data?.updated === 2 && !!deadRow?.sequential && !!liveRow?.sequential,
+    { toggled: toggled.data, dead: deadRow?.sequential, live: liveRow?.sequential }
+  );
+
+  const seqChat = () =>
+    json("/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${plaintextKey}` },
+      body: JSON.stringify({ model: "seqe2e/mock-1", messages: [{ role: "user", content: "ping" }] }),
+    });
+  const usageAfter = (maxId: number) =>
+    db
+      .query("SELECT connection_id, status FROM usage_history WHERE id > ? ORDER BY id ASC")
+      .all(maxId) as { connection_id: string | null; status: string }[];
+
+  const seqBefore = db.query("SELECT COALESCE(MAX(id), 0) AS maxId FROM usage_history").get() as { maxId: number };
+  const served = await seqChat();
+  await Bun.sleep(200);
+  const seqRows = usageAfter(seqBefore.maxId);
+  check(
+    "an exhausted key fails over to the next in the same request",
+    served.status === 200 &&
+      served.data?.choices?.[0]?.message?.content === "pong" &&
+      seqRows.length === 2 &&
+      seqRows[0].connection_id === deadId &&
+      seqRows[0].status === "error" &&
+      seqRows[1].connection_id === liveId &&
+      seqRows[1].status === "ok",
+    { status: served.status, rows: seqRows }
+  );
+  const deadCooling = (await json("/api/connections", { cookie })).data?.items?.find((item: any) => item.id === deadId);
+  check(
+    "the exhausted sequential key is switched off",
+    typeof deadCooling?.rateLimitedUntil === "number" && deadCooling.rateLimitedUntil - Date.now() > 10 * 60_000,
+    deadCooling
+  );
+
+  const againBefore = db.query("SELECT COALESCE(MAX(id), 0) AS maxId FROM usage_history").get() as { maxId: number };
+  const servedAgain = await seqChat();
+  await Bun.sleep(200);
+  const againRows = usageAfter(againBefore.maxId);
+  check(
+    "later requests skip the resting key without touching it",
+    servedAgain.status === 200 &&
+      againRows.length === 1 &&
+      againRows[0].connection_id === liveId &&
+      againRows[0].status === "ok",
+    againRows
+  );
+
+  await json("/api/connections/sequential", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ ids: [deadId, liveId], sequential: false }),
+  });
+  for (const id of [deadId, liveId]) if (id) await json(`/api/connections/${id}`, { method: "DELETE", cookie });
+}
+
 // ---------------------------------------------------------------- M1: key allowlist
 let restrictedKeyId = "";
 {

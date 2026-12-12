@@ -521,6 +521,12 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    // Sequential key groups: the top-priority connection serves until it is
+    // exhausted, then the next one takes over instead of round-robin rotation.
+    key: "015-sequential-keys",
+    sql: `ALTER TABLE provider_connections ADD COLUMN sequential INTEGER NOT NULL DEFAULT 0;`,
+  },
 ];
 
 export function runMigrations(db: Database) {

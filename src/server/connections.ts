@@ -18,6 +18,7 @@ type ConnBody = {
   apiKeys?: unknown;
   priority?: unknown;
   isActive?: unknown;
+  sequential?: unknown;
   prefix?: unknown;
 };
 
@@ -100,6 +101,7 @@ export function toConnItem(row: ConnRow) {
     account: data.account ?? row.email ?? null,
     priority: row.priority,
     isActive: !!row.is_active,
+    sequential: !!row.sequential,
     testStatus: row.test_status,
     lastError: row.last_error,
     rateLimitedUntil: row.rate_limited_until,
@@ -269,7 +271,7 @@ async function probe(row: ConnRow): Promise<ProbeResult> {
 }
 
 const COLUMNS =
-  "id, provider, auth_type, name, email, priority, is_active, test_status, last_error, rate_limited_until, data, created_at";
+  "id, provider, auth_type, name, email, priority, is_active, sequential, test_status, last_error, rate_limited_until, data, created_at";
 
 export const connectionsRoutes = new Hono();
 
@@ -457,6 +459,29 @@ connectionsRoutes.post("/", async (c) => {
   return c.json({ item: items[0], items }, 201);
 });
 
+// The dashboard toggles one provider group at a time; all member rows move
+// together so routing treats them as a sequential pool.
+connectionsRoutes.post("/sequential", async (c) => {
+  let body: { ids?: unknown; sequential?: unknown };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_body" }, 400);
+  }
+  const ids = Array.isArray(body.ids)
+    ? [...new Set(body.ids.filter((id): id is string => typeof id === "string"))]
+    : [];
+  if (!ids.length || ids.length > 500 || typeof body.sequential !== "boolean") {
+    return c.json({ error: "invalid_body" }, 400);
+  }
+  const placeholders = ids.map(() => "?").join(",");
+  db.run(
+    `UPDATE provider_connections SET sequential = ?, updated_at = ? WHERE id IN (${placeholders})`,
+    [body.sequential ? 1 : 0, Date.now(), ...ids]
+  );
+  return c.json({ ok: true, sequential: body.sequential, updated: ids.length });
+});
+
 connectionsRoutes.patch("/:id", async (c) => {
   const id = c.req.param("id");
   const row = db.query(`SELECT ${COLUMNS} FROM provider_connections WHERE id = ?`).get(id) as ConnRow | null;
@@ -546,6 +571,9 @@ connectionsRoutes.patch("/:id", async (c) => {
   }
   if (typeof body.isActive === "boolean") {
     db.run("UPDATE provider_connections SET is_active = ? WHERE id = ?", [body.isActive ? 1 : 0, id]);
+  }
+  if (typeof body.sequential === "boolean") {
+    db.run("UPDATE provider_connections SET sequential = ? WHERE id = ?", [body.sequential ? 1 : 0, id]);
   }
   if (hasBase || (newKey && row.auth_type === "apikey")) {
     db.run("UPDATE provider_connections SET data = ? WHERE id = ?", [JSON.stringify(data), id]);

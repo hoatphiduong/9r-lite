@@ -168,6 +168,7 @@ export type ConnectionItem = {
   account: string | null;
   priority: number;
   isActive: boolean;
+  sequential: boolean;
   testStatus: "untested" | "ok" | "failed";
   lastError: string | null;
   rateLimitedUntil: number | null;

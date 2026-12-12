@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useAutoRefresh } from "../lib/useAutoRefresh";
 import { writeClipboard } from "../lib/clipboard";
 import { connectionKeysToCsv, connectionKeysToText, type ExportedConnectionKey } from "../lib/keyExport";
-import { Boxes, ChevronDown, Cloud, Copy, Download, ExternalLink, KeyRound, Loader2, Pencil, Plus, Power, RefreshCw, Search, Server, Trash2, Zap } from "lucide-react";
+import { Boxes, ChevronDown, Cloud, Copy, Download, ExternalLink, KeyRound, ListOrdered, Loader2, Pencil, Plus, Power, RefreshCw, Search, Server, Trash2, Zap } from "lucide-react";
 import {
   api,
   ApiError,
@@ -395,6 +395,21 @@ export default function Providers() {
     }
   };
 
+  const toggleSequential = async (group: { label: string; items: ConnectionItem[] }) => {
+    const next = !group.items.every((conn) => conn.sequential);
+    const ids = new Set(group.items.map((conn) => conn.id));
+    try {
+      await api("/api/connections/sequential", {
+        method: "POST",
+        json: { ids: [...ids], sequential: next },
+      });
+      setConnections((list) => list.map((conn) => (ids.has(conn.id) ? { ...conn, sequential: next } : conn)));
+      toast.push(next ? `“${group.label}” now serves keys in order, one at a time.` : `“${group.label}” is back to normal rotation.`);
+    } catch (err) {
+      toast.push(err instanceof ApiError ? err.message : "Could not change the rotation mode.", "error");
+    }
+  };
+
   const confirmDelete = async () => {
     if (!deleting) return;
     setDeleteBusy(true);
@@ -643,6 +658,17 @@ export default function Providers() {
                         <span className="text-sm font-semibold text-text">{group.label}</span>
                         <Badge tone="neutral">{group.items.length}</Badge>
                       </button>
+                      {group.items.length > 1 && (
+                        <Button
+                          variant={group.items.every((conn) => conn.sequential) ? "secondary" : "ghost"}
+                          size="sm"
+                          aria-pressed={group.items.every((conn) => conn.sequential)}
+                          title="Serve with the first key until it runs out, then move to the next — no rotation while a key still works."
+                          onClick={() => void toggleSequential(group)}
+                        >
+                          <ListOrdered className="size-3.5" /> Sequential
+                        </Button>
+                      )}
                       {isEndpoint && (
                         <IconButton label={`Add keys to ${group.label}`} onClick={() => openAddKeys(group)}>
                           <Plus className="size-4" />

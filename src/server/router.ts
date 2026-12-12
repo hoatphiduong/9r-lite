@@ -25,6 +25,7 @@ export type ConnRow = {
   email: string | null;
   priority: number;
   is_active: number;
+  sequential: number;
   test_status: string;
   last_error: string | null;
   rate_limited_until: number | null;
@@ -383,6 +384,10 @@ function stickyLimit(): number {
 /** Reorder connections so the least-burned account (even usage) or the sticky account is tried first. */
 export function orderedConnections(provider: string, model: string, conns: ConnRow[]): ConnRow[] {
   if (conns.length < 2) return conns;
+  // Sequential groups ignore every rotation strategy: the saved priority
+  // order wins, so the top key serves until it is exhausted and the next one
+  // takes over (the gateway already falls through candidates within a request).
+  if (conns.every((conn) => conn.sequential)) return conns;
   if (quotaHeadroomEnabled()) return quotaHeadroomOrder(conns);
   if (evenUsageEnabled()) {
     const usage = todayUsage();

@@ -125,7 +125,8 @@ Bun.serve({
         },
       });
     }
-    const bearerOk = req.headers.get("authorization") === "Bearer test-key";
+    const seqDeadKey = req.headers.get("authorization") === "Bearer seq-dead-key";
+    const bearerOk = seqDeadKey || req.headers.get("authorization") === "Bearer test-key";
     const apiKeyOk = req.headers.get("x-api-key") === "test-key";
 
     if (req.method === "GET" && url.pathname === "/__stats") return Response.json(mockStats);
@@ -259,6 +260,11 @@ Bun.serve({
 
     if (url.pathname.endsWith("/v1/chat/completions") && req.method === "POST") {
       if (!bearerOk) return Response.json({ error: "invalid key" }, { status: 401 });
+      // An account whose quota is used up: the gateway should cool it down and
+      // serve the same request from the next key in the group.
+      if (seqDeadKey) {
+        return Response.json({ error: { message: "insufficient_quota: exceeded your current quota" } }, { status: 429 });
+      }
       const body = (await req.json().catch(() => ({}))) as { model?: string; stream?: boolean; messages?: unknown };
       mockStats.lastChatBody = body;
       mockStats.lastChatPath = url.pathname;
