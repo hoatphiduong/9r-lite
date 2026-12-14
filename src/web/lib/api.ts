@@ -385,8 +385,12 @@ export type CliToolItem = {
   connected: boolean;
 };
 
+export type CliModelSlot = { alias: string; label: string; envKey: string };
+
 export type CliToolDetail = CliToolItem & {
   install: string | null;
   baseUrl: string;
+  modelSlots: CliModelSlot[] | null;
+  modelValues: Record<string, string>;
   snippet: string;
 };

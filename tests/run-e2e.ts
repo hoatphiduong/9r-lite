@@ -27,6 +27,8 @@ const [apiPort, mockPort] = await Promise.all([freePort(), freePort()]);
 const PORT = String(apiPort);
 const MOCK_BASE = `http://${HOST}:${mockPort}`;
 const DATA_DIR = mkdtempSync(join(tmpdir(), "9r-lite-api-e2e-"));
+// CLI-tools apply writes into the user profile; keep it out of the real home.
+const FAKE_HOME = mkdtempSync(join(tmpdir(), "9r-lite-e2e-home-"));
 
 async function reachable(url: string) {
   try {
@@ -83,6 +85,8 @@ try {
         APP_SECRET: "e2e-app-secret",
         AUTH_COOKIE_SECURE: "false",
         UPSTREAM_TIMEOUT_MS: "1000",
+        USERPROFILE: FAKE_HOME,
+        HOME: FAKE_HOME,
         // Keep the destructive in-place update path out of tests.
         SELF_UPDATE_DISABLED: "1",
         // Point the OAuth-only providers at the local mock.
@@ -133,7 +137,7 @@ try {
   await waitFor(`http://127.0.0.1:${PORT}/api/health`, "test server");
 
   const suite = Bun.spawn([process.execPath, "tests/e2e.ts"], {
-    env: { ...process.env, BASE: `http://${HOST}:${PORT}`, MOCK_BASE, DATA_DIR, INITIAL_PASSWORD: PASSWORD },
+    env: { ...process.env, BASE: `http://${HOST}:${PORT}`, MOCK_BASE, DATA_DIR, FAKE_HOME, INITIAL_PASSWORD: PASSWORD },
     stdout: "inherit",
     stderr: "inherit",
   });
@@ -142,6 +146,7 @@ try {
   for (const child of children) child.kill();
   await Promise.all(children.map((child) => child.exited));
   rmSync(DATA_DIR, { recursive: true, force: true });
+  rmSync(FAKE_HOME, { recursive: true, force: true });
 }
 
 process.exit(exitCode);

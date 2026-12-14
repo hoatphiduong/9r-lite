@@ -138,6 +138,9 @@ export async function buildExec(
       );
     }
     headers.authorization = `Bearer ${token}`;
+    // Cloud Code buckets requests by client; without the IDE UA even valid
+    // entity ids answer "Requested entity was not found."
+    headers["user-agent"] = def.headers?.["user-agent"] ?? "antigravity/hub/2.33.0 darwin/arm64";
     return {
       provider: def.id,
       format: "antigravity",

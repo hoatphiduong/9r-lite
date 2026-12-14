@@ -44,6 +44,10 @@ export function openAIToAntigravityRequest(body: Any, upstreamModel: string, pro
   else if (!request.systemInstruction.role) request.systemInstruction.role = "user";
 
   const contents = Array.isArray(request.contents) ? request.contents : [];
+  // The IDE validates tool calls; Google distinguishes it from plain generateContent.
+  if (Array.isArray(request.tools) && request.tools.length > 0) {
+    request.toolConfig = { functionCallingConfig: { mode: "VALIDATED" } };
+  }
   const step = Math.max(1, contents.length * 2 - 1);
   const conversationId = randomUUID();
   const trajectoryId = randomUUID();

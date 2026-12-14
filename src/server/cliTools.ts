@@ -8,6 +8,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { requireSession } from "./auth";
 
+type ModelSlot = { alias: string; label: string; envKey: string };
+
 type CliTool = {
   id: string;
   label: string;
@@ -20,9 +22,10 @@ type CliTool = {
   format: "json" | "toml" | "env" | "manual";
   supportsApply: boolean;
   docsUrl?: string;
+  modelSlots?: ModelSlot[];
   baseUrl: (origin: string) => string;
   snippet: (origin: string, key: string) => string;
-  apply?: (configPath: string, origin: string, key: string) => void;
+  apply?: (configPath: string, origin: string, key: string, models?: Record<string, string>) => void;
 };
 
 const home = () => homedir();
@@ -43,6 +46,14 @@ function mergeJson(file: string, mutate: (json: Record<string, any>) => void) {
   writeFileSync(file, `${JSON.stringify(json, null, 2)}\n`, "utf8");
 }
 
+// Claude Code resolves its built-in aliases via these env keys, so each slot
+// can point at any model ref this gateway routes.
+const CLAUDE_MODEL_SLOTS: ModelSlot[] = [
+  { alias: "sonnet", label: "Sonnet", envKey: "ANTHROPIC_DEFAULT_SONNET_MODEL" },
+  { alias: "opus", label: "Opus", envKey: "ANTHROPIC_DEFAULT_OPUS_MODEL" },
+  { alias: "haiku", label: "Haiku", envKey: "ANTHROPIC_DEFAULT_HAIKU_MODEL" },
+];
+
 const TOOLS: CliTool[] = [
   {
     id: "claude-code",
@@ -56,6 +67,7 @@ const TOOLS: CliTool[] = [
     format: "json",
     supportsApply: true,
     docsUrl: "https://docs.anthropic.com/en/docs/claude-code/settings",
+    modelSlots: CLAUDE_MODEL_SLOTS,
     baseUrl: (origin) => origin,
     snippet: (origin, key) =>
       `{
@@ -64,9 +76,15 @@ const TOOLS: CliTool[] = [
     "ANTHROPIC_AUTH_TOKEN": "${key}"
   }
 }`,
-    apply: (file, origin, key) => {
+    apply: (file, origin, key, models) => {
       mergeJson(file, (json) => {
         json.env = { ...(json.env ?? {}), ANTHROPIC_BASE_URL: origin, ANTHROPIC_AUTH_TOKEN: key };
+        for (const slot of CLAUDE_MODEL_SLOTS) {
+          if (!models || !(slot.alias in models)) continue;
+          const value = models[slot.alias];
+          if (value) json.env[slot.envKey] = value;
+          else delete json.env[slot.envKey];
+        }
       });
     },
   },
@@ -254,6 +272,22 @@ function detected(
   };
 }
 
+function readModelValues(tool: CliTool): Record<string, string> {
+  if (!tool.modelSlots?.length) return {};
+  const file = tool.configPath();
+  if (!file || !existsSync(file)) return {};
+  try {
+    const env = JSON.parse(readFileSync(file, "utf8"))?.env ?? {};
+    const out: Record<string, string> = {};
+    for (const slot of tool.modelSlots) {
+      if (typeof env[slot.envKey] === "string") out[slot.alias] = env[slot.envKey];
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 export const cliToolsRoutes = new Hono();
 cliToolsRoutes.use("*", requireSession);
 
@@ -296,6 +330,8 @@ cliToolsRoutes.get("/:id", (c) => {
     supportsApply: tool.supportsApply,
     docsUrl: tool.docsUrl ?? null,
     baseUrl: tool.baseUrl(origin),
+    modelSlots: tool.modelSlots ?? null,
+    modelValues: readModelValues(tool),
     binaryFound: d.binary,
     configPath: d.configPath || null,
     configExists: d.configExists,
@@ -310,7 +346,7 @@ cliToolsRoutes.post("/:id/apply", async (c) => {
   if (!tool.supportsApply || !tool.apply) {
     return c.json({ error: "apply_not_supported", message: "This tool is configured in its own UI; use the snippet." }, 400);
   }
-  let body: { apiKey?: unknown };
+  let body: { apiKey?: unknown; models?: unknown };
   try {
     body = await c.req.json();
   } catch {
@@ -320,10 +356,19 @@ cliToolsRoutes.post("/:id/apply", async (c) => {
   if (!key.startsWith("sk-9r-")) {
     return c.json({ error: "api_key_required", message: "Create an API key under Endpoint and paste it here." }, 400);
   }
+  let models: Record<string, string> | undefined;
+  if (body.models && typeof body.models === "object" && !Array.isArray(body.models)) {
+    const known = new Set((tool.modelSlots ?? []).map((s) => s.alias));
+    models = {};
+    for (const [alias, value] of Object.entries(body.models as Record<string, unknown>)) {
+      if (!known.has(alias) || typeof value !== "string") continue;
+      models[alias] = value.replace(/[\r\n]/g, "").trim().slice(0, 160);
+    }
+  }
   const origin = new URL(c.req.url).origin;
   const file = tool.configPath();
   try {
-    tool.apply(file, origin, key);
+    tool.apply(file, origin, key, models);
     return c.json({ ok: true, configPath: file });
   } catch (e) {
     return c.json({ error: "apply_failed", message: e instanceof Error ? e.message : "Could not write the config." }, 500);

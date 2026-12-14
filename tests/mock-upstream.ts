@@ -631,6 +631,11 @@ Bun.serve({
       if (!agIdentityOk(body)) {
         return Response.json({ error: { message: "not the IDE client" } }, { status: 403 });
       }
+      // Cloud Code buckets request by client UA; without the IDE UA entity
+      // resolution fails even for known ids.
+      if (!(req.headers.get("user-agent") ?? "").startsWith("antigravity/hub/")) {
+        return Response.json({ error: { message: "Requested entity was not found." } }, { status: 404 });
+      }
       if (!JSON.stringify(body.request ?? {}).includes("ping")) {
         return Response.json({ error: { message: "missing user input" } }, { status: 400 });
       }

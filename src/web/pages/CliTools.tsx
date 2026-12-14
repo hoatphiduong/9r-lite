@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useAutoRefresh } from "../lib/useAutoRefresh";
 import { Check, ChevronLeft, ChevronRight, Copy, ExternalLink, Terminal, Wand2 } from "lucide-react";
-import { api, ApiError, CliToolDetail, CliToolItem, DefaultKeyItem } from "../lib/api";
+import { api, ApiError, CliToolDetail, CliToolItem, DefaultKeyItem, ModelCatalog } from "../lib/api";
 import {
   Alert,
   Badge,
@@ -12,6 +12,7 @@ import {
   EmptyState,
   Field,
   IconButton,
+  Input,
   PageHeader,
   PasswordField,
   Skeleton,
@@ -148,13 +149,17 @@ function DetailView({ id }: { id: string }) {
   const [error, setError] = useState<string | null>(null);
   const [defaults, setDefaults] = useState<DefaultKeyItem[]>([]);
   const [apiKey, setApiKey] = useState("");
+  const [models, setModels] = useState<Record<string, string>>({});
+  const [modelRefs, setModelRefs] = useState<string[]>([]);
   const [applying, setApplying] = useState(false);
   const [applyError, setApplyError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
-      setDetail(await api<CliToolDetail>(`/api/cli-tools/${id}`));
+      const res = await api<CliToolDetail>(`/api/cli-tools/${id}`);
+      setDetail(res);
       setError(null);
+      setModels((prev) => (Object.keys(prev).length ? prev : res.modelValues));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not load the setup.");
     }
@@ -165,6 +170,18 @@ function DetailView({ id }: { id: string }) {
     api<{ items: DefaultKeyItem[] }>("/api/keys/defaults")
       .then((res) => setDefaults(res.items))
       .catch(() => setDefaults([]));
+    api<ModelCatalog>("/api/models")
+      .then((catalog) => {
+        const refs = new Set<string>();
+        for (const p of catalog.providers) {
+          if (!p.connected) continue;
+          for (const m of p.models) if (!m.disabled) refs.add(`${p.provider}/${m.id}`);
+        }
+        for (const a of catalog.aliases) refs.add(a.alias);
+        for (const combo of catalog.combos) refs.add(combo.name);
+        setModelRefs([...refs].sort());
+      })
+      .catch(() => setModelRefs([]));
   }, [load]);
 
   useEffect(() => {
@@ -178,7 +195,7 @@ function DetailView({ id }: { id: string }) {
     try {
       const res = await api<{ ok: boolean; configPath: string }>(`/api/cli-tools/${detail.id}/apply`, {
         method: "POST",
-        json: { apiKey },
+        json: { apiKey, models },
       });
       toast.push(`Wrote ${res.configPath}`);
       await load();
@@ -208,7 +225,25 @@ function DetailView({ id }: { id: string }) {
   }
 
   const status = statusOf(detail);
-  const resolvedSnippet = apiKey ? detail.snippet.split("sk-9r-…").join(apiKey) : detail.snippet;
+  const snippetText = detail.modelSlots?.length
+    ? JSON.stringify(
+        {
+          env: {
+            ANTHROPIC_BASE_URL: detail.baseUrl,
+            ANTHROPIC_AUTH_TOKEN: apiKey || "sk-9r-…",
+            ...Object.fromEntries(
+              detail.modelSlots
+                .filter((slot) => models[slot.alias]?.trim())
+                .map((slot) => [slot.envKey, models[slot.alias].trim()])
+            ),
+          },
+        },
+        null,
+        2
+      )
+    : apiKey
+      ? detail.snippet.split("sk-9r-…").join(apiKey)
+      : detail.snippet;
 
   return (
     <div className="space-y-4">
@@ -294,6 +329,35 @@ function DetailView({ id }: { id: string }) {
                   </Link>
                 </div>
               )}
+              {detail.modelSlots && detail.modelSlots.length > 0 && (
+                <div className="space-y-3 rounded-lg border border-border bg-surface-2/50 p-3">
+                  <div>
+                    <p className="text-sm font-semibold">Model slots</p>
+                    <p className="mt-0.5 text-xs text-text-muted">
+                      Point Claude Code's built-in aliases at any model this gateway routes. Leave a
+                      slot blank to skip it.
+                    </p>
+                  </div>
+                  {detail.modelSlots.map((slot) => (
+                    <Field key={slot.alias} label={slot.label} htmlFor={`slot-${slot.alias}`}>
+                      <Input
+                        id={`slot-${slot.alias}`}
+                        list="cli-model-refs"
+                        placeholder="provider/model"
+                        value={models[slot.alias] ?? ""}
+                        onChange={(e) =>
+                          setModels((prev) => ({ ...prev, [slot.alias]: e.target.value }))
+                        }
+                      />
+                    </Field>
+                  ))}
+                  <datalist id="cli-model-refs">
+                    {modelRefs.map((ref) => (
+                      <option key={ref} value={ref} />
+                    ))}
+                  </datalist>
+                </div>
+              )}
               {applyError && <Alert>{applyError}</Alert>}
               <div className="flex items-center gap-3">
                 <Button size="sm" onClick={() => void apply()} loading={applying} disabled={!apiKey}>
@@ -333,7 +397,7 @@ function DetailView({ id }: { id: string }) {
           ) : (
             <p className="text-xs text-text-muted">In-app configuration; nothing is written on disk.</p>
           )}
-          <SnippetBlock text={resolvedSnippet} />
+          <SnippetBlock text={snippetText} />
         </Card>
       </div>
     </div>

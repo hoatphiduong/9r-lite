@@ -2748,6 +2748,57 @@ check(
 const unknownTool = await json("/api/cli-tools/nope", { cookie });
 check("unknown cli tool 404s", unknownTool.status === 404, unknownTool.status);
 
+const FAKE_HOME = process.env.FAKE_HOME || "";
+check(
+  "claude detail carries model slots",
+  Array.isArray(claudeToolDetail.data?.modelSlots) &&
+    claudeToolDetail.data.modelSlots.length === 3 &&
+    claudeToolDetail.data.modelSlots.every(
+      (s: any) => typeof s.alias === "string" && String(s.envKey).startsWith("ANTHROPIC_DEFAULT_") &&
+        String(s.envKey).endsWith("_MODEL")
+    ) &&
+    typeof claudeToolDetail.data?.modelValues === "object",
+  claudeToolDetail.data?.modelSlots
+);
+
+const badKeyApply = await json("/api/cli-tools/claude-code/apply", {
+  method: "POST",
+  cookie,
+  body: JSON.stringify({ apiKey: "not-a-key" }),
+});
+check("apply rejects a non-gateway key", badKeyApply.status === 400, badKeyApply.data);
+
+const applied = await json("/api/cli-tools/claude-code/apply", {
+  method: "POST",
+  cookie,
+  body: JSON.stringify({
+    apiKey: plaintextKey,
+    models: { sonnet: "gemini/gemini-4-hydrogen-high", haiku: "", rogue: "x/y" },
+  }),
+});
+check("apply writes the claude config", applied.status === 200 && applied.data?.ok === true, applied.data);
+
+const claudeSettings = JSON.parse(readFileSync(join(FAKE_HOME, ".claude", "settings.json"), "utf8"));
+check(
+  "apply maps sonnet slot and keeps the gateway env",
+  claudeSettings.env?.ANTHROPIC_DEFAULT_SONNET_MODEL === "gemini/gemini-4-hydrogen-high" &&
+    claudeSettings.env?.ANTHROPIC_AUTH_TOKEN === plaintextKey &&
+    String(claudeSettings.env?.ANTHROPIC_BASE_URL).startsWith("http") &&
+    !("ANTHROPIC_DEFAULT_HAIKU_MODEL" in (claudeSettings.env ?? {})) &&
+    !Object.keys(claudeSettings.env ?? {}).some((k) => k.includes("ROGUE")),
+  claudeSettings
+);
+
+const detailAfterApply = await json("/api/cli-tools/claude-code", { cookie });
+check(
+  "detail reflects the written slots and connected status",
+  detailAfterApply.data?.connected === true &&
+    detailAfterApply.data?.configExists === true &&
+    detailAfterApply.data?.modelValues?.sonnet === "gemini/gemini-4-hydrogen-high" &&
+    !("haiku" in (detailAfterApply.data?.modelValues ?? {})),
+  detailAfterApply.data?.modelValues
+);
+
 // cleanup e2e artifacts (combos first: a pinned connection cannot be deleted)
 if (comboId) await json(`/api/combos/${comboId}`, { method: "DELETE", cookie });
 if (offComboId) await json(`/api/combos/${offComboId}`, { method: "DELETE", cookie });
