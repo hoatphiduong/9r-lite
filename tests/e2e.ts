@@ -1479,6 +1479,12 @@ let codexChats = 0;
     noClaudeWindows.length === 2 && noClaudeWindows.every((w: any) => !String(w.label).includes("Claude")),
     noClaudeWindows
   );
+  const grantedNote = String(noClaudeItem?.providerQuota?.note ?? "");
+  check(
+    "antigravity quota note lists the granted models",
+    /Granted models: .*gemini-4-argon-high/.test(grantedNote) && !grantedNote.includes("chat_20706"),
+    grantedNote
+  );
   await fetch(`${MOCK_BASE}/__ag-claude`, {
     method: "POST",
     headers: { "content-type": "application/json" },

@@ -621,14 +621,22 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
       let windows = summaryRes.ok ? antigravitySummaryWindows(summary) : [];
       if (windows.length && models) windows = availableFamilyWindows(windows, models);
       if (!windows.length && models) windows = antigravityModelWindows(models);
+      // fetchAvailableModels is the account's actual grant list; surface it so
+      // a pick the plan does not include reads as "not granted" upstream rather
+      // than a mystery "Requested entity was not found."
+      const granted = models
+        ? Object.keys(models).filter((id) => !models![id]?.isInternal).sort()
+        : [];
+      const grantedNote = granted.length
+        ? `Granted models: ${granted.slice(0, 30).join(", ")}${granted.length > 30 ? ` (+${granted.length - 30} more)` : ""}`
+        : null;
+      const noQuotaNote = project
+        ? "Antigravity returned no quota numbers for this account yet."
+        : "No Cloud Code project is linked to this account, so there is no quota to read.";
       return {
         windows,
         plan,
-        note: windows.length
-          ? null
-          : project
-            ? "Antigravity returned no quota numbers for this account yet."
-            : "No Cloud Code project is linked to this account, so there is no quota to read.",
+        note: windows.length ? grantedNote : grantedNote ?? noQuotaNote,
       };
     },
   },
