@@ -609,6 +609,10 @@ Bun.serve({
       if (body.project !== "mock-project") {
         return Response.json({ error: { message: "missing project" } }, { status: 400 });
       }
+      // Cloud Code only knows suffix-carrying entity ids (9router parity).
+      if (body.model !== "gemini-4-hydrogen-high(high)") {
+        return Response.json({ error: { message: "Requested entity was not found." } }, { status: 404 });
+      }
       if (!JSON.stringify(body.request ?? {}).includes("ping")) {
         return Response.json({ error: { message: "missing user input" } }, { status: 400 });
       }

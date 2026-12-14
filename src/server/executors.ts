@@ -141,7 +141,7 @@ export async function buildExec(
     return {
       provider: def.id,
       format: "antigravity",
-      model: target.model,
+      model: def.models.find((m) => m.id === target.model)?.upstreamModelId ?? target.model,
       url: `${base}/v1internal:streamGenerateContent?alt=sse`,
       headers,
       connectionId: conn.id,

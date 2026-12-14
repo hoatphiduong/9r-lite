@@ -43,7 +43,7 @@ export type ProviderDef = {
   format: WireFormat;
   baseUrl: string;
   headers?: Record<string, string>;
-  models: { id: string; label: string }[];
+  models: { id: string; label: string; upstreamModelId?: string }[];
   // Public model-list endpoint when it is not `${baseUrl}/models`.
   modelsUrl?: string;
   oauth?: OAuthDef;
@@ -290,11 +290,13 @@ export const PROVIDERS: ProviderDef[] = [
     // sorts traffic by client identity and rejects the bare antigravity/<v> one.
     baseUrl: "https://daily-cloudcode-pa.googleapis.com",
     headers: { "user-agent": "antigravity/hub/2.33.0 darwin/arm64" },
+    // Cloud Code resolves models by suffix-carrying entity ids; a bare id like
+    // "gemini-4-hydrogen" answers "Requested entity was not found."
     models: [
-      { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
-      { id: "gemini-4-carbon", label: "Gemini 4 Carbon" },
-      { id: "gemini-4-argon", label: "Gemini 4 Argon" },
-      { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash" },
+      { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", upstreamModelId: "gemini-4-hydrogen-high(high)" },
+      { id: "gemini-4-carbon", label: "Gemini 4 Carbon", upstreamModelId: "gemini-4-carbon-high(high)" },
+      { id: "gemini-4-argon", label: "Gemini 4 Argon", upstreamModelId: "gemini-4-argon-high(high)" },
+      { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", upstreamModelId: "gemini-3.8-flash-medium(medium)" },
     ],
     oauth: {
       kind: "code",
