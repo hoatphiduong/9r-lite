@@ -512,6 +512,20 @@ Bun.serve({
     }
 
     // ------------------------------------------------------------ antigravity
+    // The chat envelope must look like the desktop Hub client: request id,
+    // numeric session id, agent labels and the Antigravity identity prompt.
+    const agIdentityOk = (body: Record<string, any>) => {
+      if (body.userAgent !== "antigravity") return false;
+      const requestId = String(body.requestId ?? "");
+      if (!/^agent\/[0-9a-f-]{36}\/\d+\/[0-9a-f-]{36}\/\d+$/.test(requestId)) return false;
+      const request = body.request ?? {};
+      if (!/^-?\d+$/.test(String(request.sessionId ?? ""))) return false;
+      const labels = request.labels ?? {};
+      if (labels.trajectory_id !== requestId.split("/")[3]) return false;
+      if (typeof labels.last_step_index !== "string") return false;
+      if (!JSON.stringify(request.systemInstruction ?? {}).includes("You are Antigravity")) return false;
+      return true;
+    };
     // The sign-in mirrors the Antigravity desktop client: userinfo, then
     // loadCodeAssist (IDE user agent + x-request-source: local), then
     // onboardUser when the account has no Cloud Code project yet.
@@ -610,8 +624,12 @@ Bun.serve({
         return Response.json({ error: { message: "missing project" } }, { status: 400 });
       }
       // Cloud Code only knows suffix-carrying entity ids (9router parity).
-      if (body.model !== "gemini-4-hydrogen-high(high)") {
+      const entityModels = ["gemini-4-hydrogen-high(high)", "claude-sonnet-5-5-medium(medium)"];
+      if (!entityModels.includes(body.model)) {
         return Response.json({ error: { message: "Requested entity was not found." } }, { status: 404 });
+      }
+      if (!agIdentityOk(body)) {
+        return Response.json({ error: { message: "not the IDE client" } }, { status: 403 });
       }
       if (!JSON.stringify(body.request ?? {}).includes("ping")) {
         return Response.json({ error: { message: "missing user input" } }, { status: 400 });

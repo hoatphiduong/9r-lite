@@ -297,6 +297,10 @@ export const PROVIDERS: ProviderDef[] = [
       { id: "gemini-4-carbon", label: "Gemini 4 Carbon", upstreamModelId: "gemini-4-carbon-high(high)" },
       { id: "gemini-4-argon", label: "Gemini 4 Argon", upstreamModelId: "gemini-4-argon-high(high)" },
       { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", upstreamModelId: "gemini-3.8-flash-medium(medium)" },
+      { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", upstreamModelId: "claude-sonnet-5-5-medium(medium)" },
+      { id: "claude-opus-5-5", label: "Claude Opus 5.5", upstreamModelId: "claude-opus-5-5-medium(medium)" },
+      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+      { id: "claude-opus-4-6-thinking", label: "Claude Opus 4.6 (Thinking)" },
     ],
     oauth: {
       kind: "code",

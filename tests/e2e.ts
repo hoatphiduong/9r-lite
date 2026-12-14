@@ -1381,6 +1381,22 @@ let codexChats = 0;
     chat.data?.usage
   );
 
+  const chatClaude = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "antigravity/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "antigravity claude chat resolves the entity",
+    chatClaude.status === 200 && chatClaude.data?.choices?.[0]?.message?.content === "pong-antigravity",
+    chatClaude.data
+  );
+  check(
+    "antigravity claude chat labels the trajectory",
+    chatClaude.data?.usage?.prompt_tokens === 6,
+    chatClaude.data?.usage
+  );
+
   // 9router parity: an account that never ran the Antigravity IDE has no Cloud
   // Code project, so the sign-in has to provision one through onboardUser.
   const modeSwitch = await fetch(`${MOCK_BASE}/__ag-mode`, {

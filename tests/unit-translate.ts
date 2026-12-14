@@ -424,6 +424,34 @@ const collect = async <T,>(gen: AsyncGenerator<T>): Promise<T[]> => {
     req.model === "gem-x" && req.project === "proj-1" && req.request.contents[0].parts[0].text === "yo",
     req
   );
+  check(
+    "antigravity req carries the IDE identity",
+    req.userAgent === "antigravity" &&
+      /^agent\/[0-9a-f-]{36}\/\d+\/[0-9a-f-]{36}\/1$/.test(req.requestId) &&
+      /^-\d+$/.test(req.request.sessionId) &&
+      req.request.labels?.trajectory_id === req.requestId.split("/")[3] &&
+      req.request.labels?.last_step_index === "0" &&
+      req.request.systemInstruction.parts[0].text.includes("You are Antigravity"),
+    { requestId: req.requestId, labels: req.request.labels, sessionId: req.request.sessionId }
+  );
+
+  const ag4 = openAIToAntigravityRequest(
+    { messages: [{ role: "user", content: "hi" }], temperature: 0.5, top_p: 0.9, max_tokens: 100000 },
+    "gemini-4-hydrogen-high(high)"
+  );
+  check(
+    "antigravity gemini-4 drops sampling and caps output",
+    ag4.request.generationConfig.temperature === undefined &&
+      ag4.request.generationConfig.topP === undefined &&
+      ag4.request.generationConfig.maxOutputTokens === 64000,
+    ag4.request.generationConfig
+  );
+  const agClaude = openAIToAntigravityRequest({ messages: [{ role: "user", content: "hi" }] }, "claude-sonnet-5-5-medium(medium)");
+  check(
+    "antigravity claude labels the trajectory",
+    agClaude.request.labels.used_claude === "true" && agClaude.request.labels.used_claude_conservative === "true",
+    agClaude.request.labels
+  );
 
   const stream = sseStream(async (emit) => {
     emit({ response: { candidates: [{ content: { parts: [{ text: "ok" }] } }] } });
