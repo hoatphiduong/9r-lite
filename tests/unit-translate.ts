@@ -9,6 +9,7 @@ import {
   openAIToGeminiRequest,
   geminiResponseToOpenAI,
   geminiUrl,
+  toGeminiToolSchema,
 } from "../src/server/translate/openai-gemini";
 import {
   openAIChunks,
@@ -209,6 +210,46 @@ const collect = async <T,>(gen: AsyncGenerator<T>): Promise<T[]> => {
   check("gemini inlineData", req.contents[0].parts[0].inlineData.mimeType === "image/jpeg", req.contents[0]);
   check("gemini generationConfig", req.generationConfig.temperature === 0.2 && req.generationConfig.stopSequences[0] === "END", req.generationConfig);
   check("gemini tool declarations", req.tools[0].functionDeclarations[0].name === "go", req.tools);
+
+  // Qoder sends full JSON Schema in tool parameters; Cloud Code's Schema proto
+  // rejects keywords it does not know ("$schema", "additionalProperties", ...).
+  const qoderSchema = toGeminiToolSchema({
+    $schema: "http://json-schema.org/draft-07/schema#",
+    type: "object",
+    additionalProperties: false,
+    required: ["path", "depth"],
+    properties: {
+      path: { type: "string", description: "File path", $id: "path" },
+      options: { $ref: "#/$defs/Options" },
+      mode: { oneOf: [{ const: "fast" }, { const: "slow" }] },
+      tags: { type: ["array", "null"], items: { type: "string" } },
+      depth: { type: "integer", minimum: 1, exclusiveMaximum: 9 },
+    },
+    $defs: { Options: { type: "object", properties: { follow: { type: "boolean" } }, additionalProperties: false } },
+  });
+  const qoderSerialized = JSON.stringify(qoderSchema);
+  check(
+    "gemini tool schema drops JSON-Schema-only keywords",
+    !qoderSerialized.includes("$schema") &&
+      !qoderSerialized.includes("additionalProperties") &&
+      !qoderSerialized.includes("$ref") &&
+      !qoderSerialized.includes("exclusiveMaximum") &&
+      !qoderSerialized.includes("oneOf"),
+    qoderSchema
+  );
+  check(
+    "gemini tool schema keeps the declared fields",
+    qoderSchema.type === "object" &&
+      qoderSchema.required?.join(",") === "path,depth" &&
+      qoderSchema.properties.path.description === "File path" &&
+      qoderSchema.properties.options.properties?.follow?.type === "boolean" &&
+      qoderSchema.properties.tags.nullable === true &&
+      qoderSchema.properties.tags.items.type === "string" &&
+      qoderSchema.properties.depth.minimum === 1 &&
+      qoderSchema.properties.mode.anyOf?.[0]?.enum?.[0] === "fast" &&
+      qoderSchema.properties.mode.anyOf?.[1]?.enum?.[0] === "slow",
+    qoderSchema
+  );
 
   const res = geminiResponseToOpenAI(
     {

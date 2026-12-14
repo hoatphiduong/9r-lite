@@ -1443,6 +1443,37 @@ let codexChats = 0;
     chatTiered.status === 200 && chatTiered.data?.choices?.[0]?.message?.content === "pong-antigravity",
     chatTiered.data
   );
+  // Qoder and MCP bridges send full JSON Schema in tool parameters; Cloud Code
+  // rejects keywords its Schema proto does not define, so they are stripped.
+  const chatTools = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({
+      model: "antigravity/gemini-4-hydrogen",
+      messages: [{ role: "user", content: "ping" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "read_file",
+            description: "Read a file",
+            parameters: {
+              $schema: "http://json-schema.org/draft-07/schema#",
+              type: "object",
+              additionalProperties: false,
+              properties: { path: { type: "string" } },
+              required: ["path"],
+            },
+          },
+        },
+      ],
+    }),
+  });
+  check(
+    "antigravity chat accepts Qoder-style tool schemas",
+    chatTools.status === 200 && chatTools.data?.choices?.[0]?.message?.content === "pong-antigravity",
+    chatTools.data
+  );
   await fetch(`${MOCK_BASE}/__ag-claude`, {
     method: "POST",
     headers: { "content-type": "application/json" },

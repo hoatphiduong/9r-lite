@@ -652,6 +652,17 @@ Bun.serve({
       if (!(body.model in entityEffort) || !granted[body.model]) {
         return Response.json({ error: { message: "Requested entity was not found." } }, { status: 404 });
       }
+      // Cloud Code's Schema proto rejects JSON-Schema keywords it does not
+      // define; mirror that so a client schema leaking through is caught here.
+      for (const decl of body.request?.tools?.[0]?.functionDeclarations ?? []) {
+        const parameters = JSON.stringify(decl?.parameters ?? {});
+        if (parameters.includes('"$schema"') || parameters.includes('"additionalProperties"')) {
+          return Response.json(
+            { error: { message: "Invalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[0].parameters': Cannot find field." } },
+            { status: 400 }
+          );
+        }
+      }
       if (body.request?.generationConfig?.thinkingConfig?.thinkingLevel !== entityEffort[body.model]) {
         return Response.json({ error: { message: "missing thinking effort" } }, { status: 400 });
       }
