@@ -13,6 +13,7 @@ const mockStats: {
   freePiChatModel: string | null;
   quotaPaths: string[];
   flakyCalls: Map<string, number>;
+  antigravityOnboardCalls: number;
 } = {
   chatRequests: 0,
   lastChatBody: null,
@@ -23,7 +24,13 @@ const mockStats: {
   freePiChatModel: null,
   quotaPaths: [],
   flakyCalls: new Map(),
+  antigravityOnboardCalls: 0,
 };
+
+// "ready" answers loadCodeAssist with a project; "onboard" pretends the account
+// never ran the Antigravity IDE, so the sign-in has to provision one via
+// onboardUser like the desktop client does on first launch.
+const antigravityFlow = { mode: "ready" as "ready" | "onboard" };
 
 const enc = new TextEncoder();
 
@@ -130,6 +137,11 @@ Bun.serve({
     const apiKeyOk = req.headers.get("x-api-key") === "test-key";
 
     if (req.method === "GET" && url.pathname === "/__stats") return Response.json(mockStats);
+    if (req.method === "POST" && url.pathname === "/__ag-mode") {
+      const body = (await req.json().catch(() => ({}))) as Record<string, any>;
+      antigravityFlow.mode = body.mode === "onboard" ? "onboard" : "ready";
+      return Response.json({ ok: true, mode: antigravityFlow.mode });
+    }
     if (req.method === "POST" && url.pathname.endsWith("/v1/chat/completions")) mockStats.chatRequests += 1;
 
     const vendorModelsPath = /^\/vendor-[a-z0-9-]+\/v1\/models$/.test(url.pathname);
@@ -494,10 +506,45 @@ Bun.serve({
     }
 
     // ------------------------------------------------------------ antigravity
+    // The sign-in mirrors the Antigravity desktop client: userinfo, then
+    // loadCodeAssist (IDE user agent + x-request-source: local), then
+    // onboardUser when the account has no Cloud Code project yet.
+    if (req.method === "GET" && url.pathname === "/oauth/userinfo") {
+      if (req.headers.get("authorization") !== "Bearer access-ag-1") return unauthorized();
+      return Response.json({ email: "ag-user@example.com" });
+    }
+
     if (req.method === "POST" && url.pathname === "/antigravity/v1internal:loadCodeAssist") {
       const auth = req.headers.get("authorization");
       if (auth !== "Bearer access-ag-1" && auth !== "Bearer access-ag-refreshed") return unauthorized();
-      return Response.json({ cloudaicompanionProject: "mock-project" });
+      if (req.headers.get("x-request-source") !== "local" || !String(req.headers.get("user-agent") ?? "").startsWith("antigravity/hub/")) {
+        return Response.json({ error: { message: "not the IDE client" } }, { status: 403 });
+      }
+      const body = (await req.json().catch(() => ({}))) as Record<string, any>;
+      const metadata = body.metadata ?? {};
+      if (metadata.ideType !== 9 || typeof metadata.platform !== "number" || metadata.pluginType !== 2) {
+        return Response.json({ error: { message: "bad client metadata" } }, { status: 400 });
+      }
+      if (antigravityFlow.mode === "onboard") {
+        return Response.json({ allowedTiers: [{ id: "free-tier", isDefault: true }] });
+      }
+      return Response.json({
+        cloudaicompanionProject: "mock-project",
+        allowedTiers: [{ id: "legacy-tier", isDefault: true }],
+      });
+    }
+
+    if (req.method === "POST" && url.pathname === "/antigravity/v1internal:onboardUser") {
+      if (req.headers.get("authorization") !== "Bearer access-ag-1") return unauthorized();
+      if (req.headers.get("x-request-source") !== "local" || !String(req.headers.get("user-agent") ?? "").startsWith("antigravity/hub/")) {
+        return Response.json({ error: { message: "not the IDE client" } }, { status: 403 });
+      }
+      const body = (await req.json().catch(() => ({}))) as Record<string, any>;
+      if (antigravityFlow.mode !== "onboard" || body.tier_id !== "free-tier") {
+        return Response.json({ error: { message: "unexpected onboarding" } }, { status: 400 });
+      }
+      mockStats.antigravityOnboardCalls += 1;
+      return Response.json({ done: true, response: { cloudaicompanionProject: "onboard-project" } });
     }
 
     if (req.method === "POST" && url.pathname === "/antigravity/v1internal:streamGenerateContent") {

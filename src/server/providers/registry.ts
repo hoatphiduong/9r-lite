@@ -21,6 +21,12 @@ export type OAuthDef = {
   loopbackCallback?: { port: number; path: string };
   // GitHub-style: exchange the OAuth token for a Copilot token before use.
   copilotTokenUrl?: string;
+  // Profile of the signed-in account (Antigravity stores the email).
+  userInfoUrl?: string;
+  // Antigravity provisions a Cloud Code project during sign-in: loadCodeAssist
+  // reads it, onboardUser creates one for accounts that never ran the IDE.
+  loadCodeAssistUrl?: string;
+  onboardUserUrl?: string;
   // Device-flow variants. "minimax": PKCE S256 on the device request, an
   // audience parameter, polls keyed by user_code when no device_code comes
   // back, and a {status} envelope instead of error codes.
@@ -279,8 +285,11 @@ export const PROVIDERS: ProviderDef[] = [
     label: "Antigravity",
     auth: ["oauth"],
     format: "antigravity",
-    baseUrl: "https://cloudcode-pa.googleapis.com",
-    headers: { "user-agent": "antigravity/1.0.0" },
+    // Chat runs on the Antigravity daily host; the project endpoints below live
+    // on cloudcode-pa. The user agent matches the desktop Hub client: Google
+    // sorts traffic by client identity and rejects the bare antigravity/<v> one.
+    baseUrl: "https://daily-cloudcode-pa.googleapis.com",
+    headers: { "user-agent": "antigravity/hub/2.33.0 darwin/arm64" },
     models: [
       { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
       { id: "gemini-4-carbon", label: "Gemini 4 Carbon" },
@@ -293,10 +302,15 @@ export const PROVIDERS: ProviderDef[] = [
       clientSecret: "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",
       authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
       tokenUrl: "https://oauth2.googleapis.com/token",
+      userInfoUrl: "https://www.googleapis.com/oauth2/v1/userinfo",
+      loadCodeAssistUrl: "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+      onboardUserUrl: "https://cloudcode-pa.googleapis.com/v1internal:onboardUser",
       scopes: [
         "https://www.googleapis.com/auth/cloud-platform",
         "https://www.googleapis.com/auth/userinfo.email",
         "https://www.googleapis.com/auth/userinfo.profile",
+        "https://www.googleapis.com/auth/cclog",
+        "https://www.googleapis.com/auth/experimentsandconfigs",
       ],
       extraAuthParams: { access_type: "offline", prompt: "consent" },
       // Google only accepts localhost callback URIs for this OAuth client. A
@@ -609,6 +623,9 @@ export function getProvider(id: string): ProviderDef | undefined {
 //   OAUTH_<ID>_TOKEN_URL
 //   OAUTH_<ID>_DEVICE_URL
 //   OAUTH_<ID>_LOOPBACK_PORT        move a loopback callback off its default port
+//   OAUTH_<ID>_USERINFO_URL         profile endpoint (Antigravity)
+//   OAUTH_<ID>_LOAD_CODE_ASSIST_URL project lookup endpoint (Antigravity)
+//   OAUTH_<ID>_ONBOARD_USER_URL     project provisioning endpoint (Antigravity)
 for (const p of PROVIDERS) {
   const key = p.id.toUpperCase();
   const base = process.env[`PROVIDER_${key}_BASE_URL`];
@@ -623,6 +640,9 @@ for (const p of PROVIDERS) {
   oauth.tokenUrl = process.env[`OAUTH_${key}_TOKEN_URL`] || oauth.tokenUrl;
   const deviceUrl = process.env[`OAUTH_${key}_DEVICE_URL`];
   if (deviceUrl) oauth.deviceCodeUrl = deviceUrl;
+  oauth.userInfoUrl = process.env[`OAUTH_${key}_USERINFO_URL`] || oauth.userInfoUrl;
+  oauth.loadCodeAssistUrl = process.env[`OAUTH_${key}_LOAD_CODE_ASSIST_URL`] || oauth.loadCodeAssistUrl;
+  oauth.onboardUserUrl = process.env[`OAUTH_${key}_ONBOARD_USER_URL`] || oauth.onboardUserUrl;
   const loopbackPort = Number(process.env[`OAUTH_${key}_LOOPBACK_PORT`]);
   if (oauth.loopbackCallback && Number.isInteger(loopbackPort) && loopbackPort >= 0) {
     oauth.loopbackCallback.port = loopbackPort;

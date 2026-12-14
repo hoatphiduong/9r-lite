@@ -1380,6 +1380,50 @@ let codexChats = 0;
     chat.data?.usage?.prompt_tokens === 6 && chat.data?.usage?.completion_tokens === 2 && chat.data?.usage?.prompt_tokens_details?.cached_tokens === 1,
     chat.data?.usage
   );
+
+  // 9router parity: an account that never ran the Antigravity IDE has no Cloud
+  // Code project, so the sign-in has to provision one through onboardUser.
+  const modeSwitch = await fetch(`${MOCK_BASE}/__ag-mode`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mode: "onboard" }),
+  });
+  check("mock switches to the no-project account", modeSwitch.status === 200, modeSwitch.status);
+  const startOnboard = await json("/api/oauth/antigravity/start", { method: "POST", cookie });
+  const authorizeOnboard = await fetch(startOnboard.data.url, { redirect: "manual" });
+  const onboardRedirect = authorizeOnboard.headers.get("location") ?? "";
+  check(
+    "onboarding sign-in reaches the loopback callback",
+    authorizeOnboard.status === 302 && onboardRedirect.startsWith(startOnboard.data.redirectUri),
+    { status: authorizeOnboard.status, onboardRedirect: onboardRedirect.slice(0, 120) }
+  );
+  const onboardCallback = await fetch(onboardRedirect);
+  check("onboarding sign-in completes", onboardCallback.status === 200, onboardCallback.status);
+  const onboardState = new URL(onboardRedirect).searchParams.get("state") ?? "";
+  const onboardOutcome = db
+    .query("SELECT connection_id, error FROM oauth_outcomes WHERE state = ?")
+    .get(onboardState) as { connection_id: string | null; error: string | null } | null;
+  const onboardConn = onboardOutcome?.connection_id
+    ? (db
+        .query("SELECT data, test_status, last_error FROM provider_connections WHERE id = ?")
+        .get(onboardOutcome.connection_id) as { data: string; test_status: string; last_error: string | null } | null)
+    : null;
+  const onboardData = onboardConn ? JSON.parse(onboardConn.data) : {};
+  check(
+    "a project-less account is onboarded instead of rejected",
+    !!onboardConn &&
+      onboardConn.test_status === "ok" &&
+      onboardData.project === "onboard-project" &&
+      onboardData.account === "ag-user@example.com",
+    { outcome: onboardOutcome, status: onboardConn?.test_status, data: onboardData }
+  );
+  const agStats = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
+  check("onboarding called onboardUser once", agStats.antigravityOnboardCalls === 1, agStats.antigravityOnboardCalls);
+  await fetch(`${MOCK_BASE}/__ag-mode`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mode: "ready" }),
+  });
 }
 
 // ---------------------------------------------------------------- M2: usage routing graph data

@@ -88,7 +88,7 @@ async function exchangeCode(def: OAuthDef, code: string, verifier: string, redir
 function insertConnection(
   providerId: string,
   tokens: Record<string, any>,
-  extra: { account?: string; project?: string; copilotToken?: string; copilotExpiresAt?: number }
+  extra: { account?: string; project?: string; copilotToken?: string; copilotExpiresAt?: number; error?: string }
 ) {
   const id = crypto.randomUUID();
   const now = Date.now();
@@ -105,9 +105,18 @@ function insertConnection(
   if (extra.copilotToken && tokens.access_token) data.copilotEnc = encryptSecret(tokens.access_token);
   db.run(
     `INSERT INTO provider_connections
-       (id, provider, auth_type, name, priority, is_active, test_status, data, created_at, updated_at)
-     VALUES (?, ?, 'oauth', ?, 100, 1, 'ok', ?, ?, ?)`,
-    [id, providerId, def?.label ?? providerId, JSON.stringify(data), now, now]
+       (id, provider, auth_type, name, priority, is_active, test_status, data, last_error, created_at, updated_at)
+     VALUES (?, ?, 'oauth', ?, 100, 1, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      providerId,
+      def?.label ?? providerId,
+      extra.error ? "failed" : "ok",
+      JSON.stringify(data),
+      extra.error ?? null,
+      now,
+      now,
+    ]
   );
   return id;
 }
@@ -135,8 +144,8 @@ async function completeTokens(providerId: string, tokens: Record<string, any>): 
     return insertConnection(providerId, tokens, { account: codexAccount(tokens) });
   }
   if (def.format === "antigravity") {
-    const project = await fetchAntigravityProject(def, tokens.access_token);
-    return insertConnection(providerId, tokens, { project });
+    const provisioned = await provisionAntigravity(def, tokens.access_token);
+    return insertConnection(providerId, tokens, provisioned);
   }
   return insertConnection(providerId, tokens, {});
 }
@@ -156,21 +165,118 @@ function codexAccount(tokens: Record<string, any>): string | undefined {
   return typeof account === "string" ? account : undefined;
 }
 
-/** Antigravity needs a Cloud Code Assist project id before it can route. */
-async function fetchAntigravityProject(def: ProviderDef, accessToken: string): Promise<string> {
-  const base = def.baseUrl.replace(/\/+$/, "");
-  const res = await fetch(`${base}/v1internal:loadCodeAssist`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
-  });
-  const json = (await res.json().catch(() => ({}))) as Record<string, any>;
-  if (!res.ok) {
-    throw new Error(json?.error?.message || `Could not load the Cloud Code project (${res.status}).`);
+// Antigravity provisioning, same shape as the official sign-in: read the
+// Cloud Code project with loadCodeAssist, and when the account never ran the
+// Antigravity IDE, run onboardUser (what the IDE does on first launch) until
+// Google hands out a project id.
+const AG_ONBOARD_ATTEMPTS = 5;
+const AG_ONBOARD_POLL_MS = 2000;
+const AG_ONBOARD_TIMEOUT_MS = 15_000;
+
+/** ClientMetadata.Platform enum of the Antigravity binary. */
+function antigravityPlatform(): number {
+  const os = process.platform;
+  const arch = process.arch;
+  if (os === "darwin") return arch === "arm64" ? 2 : 1;
+  if (os === "linux") return arch === "arm64" ? 4 : 3;
+  if (os === "win32") return 5;
+  return 0;
+}
+
+function antigravityProjectId(value: any): string {
+  return String(typeof value === "string" ? value : value?.id ?? "").trim();
+}
+
+async function antigravityEmail(url: string | undefined, accessToken: string): Promise<string | undefined> {
+  if (!url) return undefined;
+  try {
+    const res = await fetch(`${url}?alt=json`, {
+      headers: { authorization: `Bearer ${accessToken}`, "x-request-source": "local" },
+      signal: AbortSignal.timeout(AG_ONBOARD_TIMEOUT_MS),
+    });
+    if (!res.ok) return undefined;
+    const json = (await res.json().catch(() => ({}))) as Record<string, any>;
+    return typeof json.email === "string" && json.email ? json.email : undefined;
+  } catch {
+    return undefined;
   }
-  const project = json.cloudaicompanionProject;
-  if (!project) throw new Error("This Google account has no Cloud Code Assist project enabled.");
-  return String(project);
+}
+
+async function provisionAntigravity(def: ProviderDef, accessToken: string): Promise<{ account?: string; project?: string; error?: string }> {
+  const oauth = def.oauth;
+  if (!oauth) return { error: "Provider has no OAuth definition." };
+  const headers = {
+    authorization: `Bearer ${accessToken}`,
+    "content-type": "application/json",
+    accept: "application/json",
+    "user-agent": def.headers?.["user-agent"] ?? "antigravity/hub/2.33.0 darwin/arm64",
+    "x-request-source": "local",
+  };
+  const metadata = { ideType: 9, platform: antigravityPlatform(), pluginType: 2 };
+  const account = await antigravityEmail(oauth.userInfoUrl, accessToken);
+
+  let project = "";
+  let tier = "legacy-tier";
+  let lastError = "";
+  if (oauth.loadCodeAssistUrl) {
+    try {
+      const res = await fetch(oauth.loadCodeAssistUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ metadata }),
+        signal: AbortSignal.timeout(AG_ONBOARD_TIMEOUT_MS),
+      });
+      const json = (await res.json().catch(() => ({}))) as Record<string, any>;
+      if (res.ok) {
+        project = antigravityProjectId(json.cloudaicompanionProject);
+        const tiers = Array.isArray(json.allowedTiers) ? json.allowedTiers : [];
+        const preferred = tiers.find((t: any) => t?.isDefault && t?.id);
+        if (preferred) tier = String(preferred.id).trim();
+      } else {
+        lastError = json?.error?.message || `Could not load the Cloud Code project (${res.status}).`;
+      }
+    } catch (e) {
+      lastError = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  if (!project && oauth.onboardUserUrl) {
+    for (let attempt = 0; attempt < AG_ONBOARD_ATTEMPTS; attempt++) {
+      try {
+        const res = await fetch(oauth.onboardUserUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ tier_id: tier, metadata }),
+          signal: AbortSignal.timeout(AG_ONBOARD_TIMEOUT_MS),
+        });
+        if (res.ok) {
+          const json = (await res.json().catch(() => ({}))) as Record<string, any>;
+          if (json.done === true) {
+            project = antigravityProjectId(json.response?.cloudaicompanionProject);
+            if (project) break;
+          }
+        } else if (res.status !== 429 && res.status < 500) {
+          // A refusal (for example Google wanting a user-supplied GCP project)
+          // will not change on a retry.
+          lastError = `Google did not provision a Cloud Code project (${res.status}).`;
+          break;
+        }
+      } catch {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, AG_ONBOARD_POLL_MS));
+    }
+  }
+
+  if (!project) {
+    return {
+      account,
+      error:
+        (lastError ? `${lastError} ` : "") +
+        "Sign in to the Antigravity IDE once with this Google account, then reconnect it here.",
+    };
+  }
+  return { account, project };
 }
 
 export function oauthCapability(providerId: string): { ok: boolean; reason?: string } {

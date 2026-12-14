@@ -129,6 +129,14 @@ export async function buildExec(
   }
   if (def.format === "antigravity") {
     const data = dataOf(conn);
+    // An empty project id would leave Google answering a delayed, detail-free
+    // 429; fail fast with the reason instead.
+    const project = typeof data.project === "string" ? data.project.trim() : "";
+    if (!project) {
+      throw new Error(
+        "This Antigravity account has no Cloud Code project yet. Sign in to the Antigravity IDE once with it, then reconnect the account."
+      );
+    }
     headers.authorization = `Bearer ${token}`;
     return {
       provider: def.id,
@@ -138,7 +146,7 @@ export async function buildExec(
       headers,
       connectionId: conn.id,
       label: conn.name ?? def.label,
-      project: typeof data.project === "string" ? data.project : undefined,
+      project,
       streamOnly: true,
     };
   }
