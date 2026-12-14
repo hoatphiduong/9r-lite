@@ -1431,6 +1431,18 @@ let codexChats = 0;
       !ungrantedMessage.includes("chat_20706"),
     chatUngranted.data
   );
+  // Newer projects list some generations under a "-tiered" entity name; the
+  // catalog id must resolve onto it and the effort rides along.
+  const chatTiered = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "antigravity/gemini-3.8-flash", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "antigravity tiered entity families adapt the configured id",
+    chatTiered.status === 200 && chatTiered.data?.choices?.[0]?.message?.content === "pong-antigravity",
+    chatTiered.data
+  );
   await fetch(`${MOCK_BASE}/__ag-claude`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -1524,6 +1536,27 @@ let codexChats = 0;
     "antigravity quota note lists the granted models",
     /Granted models: .*gemini-4-argon-high/.test(grantedNote) && !grantedNote.includes("chat_20706"),
     grantedNote
+  );
+  // Grants are per account: when the first account lacks the family, the chat
+  // must fall through to the connected account that is granted it.
+  const chatFallthrough = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "antigravity/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "a chat falls through to the antigravity account granted the model",
+    chatFallthrough.status === 200 && chatFallthrough.data?.choices?.[0]?.message?.content === "pong-antigravity",
+    chatFallthrough.data
+  );
+  await Bun.sleep(200);
+  const fallthroughRow = db
+    .query("SELECT connection_id FROM usage_history ORDER BY id DESC LIMIT 1")
+    .get() as { connection_id: string | null } | null;
+  check(
+    "the fallthrough chat is served by the account that holds the grant",
+    !!onboardOutcome?.connection_id && fallthroughRow?.connection_id === onboardOutcome.connection_id,
+    { served: fallthroughRow, onboard: onboardOutcome?.connection_id }
   );
   await fetch(`${MOCK_BASE}/__ag-claude`, {
     method: "POST",

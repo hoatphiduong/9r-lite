@@ -493,6 +493,21 @@ const collect = async <T,>(gen: AsyncGenerator<T>): Promise<T[]> => {
     grantAdjustedUpstream("gemini-4-hydrogen-high(high)", ["gemini-4-hydrogen-low"]) === "gemini-4-hydrogen-low(low)"
   );
   check(
+    "a tiered entity name matches its plain family and keeps the effort",
+    grantAdjustedUpstream("gemini-3.8-flash-medium(medium)", ["gemini-3.8-flash-tiered"]) ===
+      "gemini-3.8-flash-tiered(medium)"
+  );
+  check(
+    "tiered entities keep their own tier in the family comparison",
+    grantAdjustedUpstream("gemini-4-hydrogen-high(high)", ["gemini-4-hydrogen-tiered-high"]) ===
+      "gemini-4-hydrogen-tiered-high(high)"
+  );
+  check(
+    "an exact tiered grant beats a plain family sibling",
+    grantAdjustedUpstream("gemini-3.8-flash-tiered(high)", ["gemini-3.8-flash-tiered", "gemini-3.8-flash-high"]) ===
+      "gemini-3.8-flash-tiered(high)"
+  );
+  check(
     "unknown grants fall back to the configured entity",
     grantAdjustedUpstream("claude-opus-5-5-medium(medium)", null) === "claude-opus-5-5-medium(medium)" &&
       grantAdjustedUpstream("claude-sonnet-4-6", ["claude-sonnet-4-6"]) === "claude-sonnet-4-6"

@@ -526,6 +526,19 @@ Bun.serve({
       if (!JSON.stringify(request.systemInstruction ?? {}).includes("You are Antigravity")) return false;
       return true;
     };
+    // Grants are per Cloud Code project: the onboarding account holds the
+    // Claude family while the first account stays Gemini-only until the flag
+    // turns Claude on. One generation ships as "-tiered" on newer projects.
+    const agGrants = (project: string): Record<string, boolean> => {
+      const claude = project === "onboard-project" || antigravityFlow.claudeModels;
+      return {
+        "gemini-4-argon-high": true,
+        "gemini-4-hydrogen-high": true,
+        "gemini-3.8-flash-tiered": true,
+        ...(claude ? { "claude-sonnet-5-5-medium": true, "claude-opus-5-5-high": true } : {}),
+      };
+    };
+    const agProjectOk = (project: unknown) => project === "mock-project" || project === "onboard-project";
     // The sign-in mirrors the Antigravity desktop client: userinfo, then
     // loadCodeAssist (IDE user agent + x-request-source: local), then
     // onboardUser when the account has no Cloud Code project yet.
@@ -590,15 +603,14 @@ Bun.serve({
         return Response.json({ error: { message: "missing client identity" } }, { status: 403 });
       }
       const body = (await req.json().catch(() => ({}))) as Record<string, any>;
-      if (body.project !== "mock-project") {
+      if (!agProjectOk(body.project)) {
         return Response.json({ error: { message: "missing project" } }, { status: 400 });
       }
-      const models: Record<string, any> = {
-        "gemini-4-argon-high": { quotaInfo: { remainingFraction: 0.5, resetTime: "2030-01-01T03:00:00Z" } },
-        "gemini-3.8-flash-medium": { quotaInfo: { remainingFraction: 0.8, resetTime: "2030-01-01T03:00:00Z" } },
-        "chat_20706": { isInternal: true },
-      };
-      if (antigravityFlow.claudeModels) {
+      const models: Record<string, any> = { chat_20706: { isInternal: true } };
+      for (const id of Object.keys(agGrants(String(body.project)))) {
+        models[id] = { quotaInfo: { remainingFraction: 0.5, resetTime: "2030-01-01T03:00:00Z" } };
+      }
+      if (models["claude-sonnet-5-5-medium"]) {
         models["claude-sonnet-5-5-medium"] = { quotaInfo: { remainingFraction: 0, resetTime: "2030-01-01T04:00:00Z" } };
         // Opus is granted only at its high tier: the base catalog id must be
         // routed to the granted entity instead of the medium default.
@@ -623,20 +635,21 @@ Bun.serve({
     if (req.method === "POST" && url.pathname === "/antigravity/v1internal:streamGenerateContent") {
       if (req.headers.get("authorization") !== "Bearer access-ag-1") return unauthorized();
       const body = (await req.json().catch(() => ({}))) as Record<string, any>;
-      if (body.project !== "mock-project") {
+      if (!agProjectOk(body.project)) {
         return Response.json({ error: { message: "missing project" } }, { status: 400 });
       }
       // Cloud Code entities are the stripped ids; the (effort) suffix never
       // reaches the wire, the level rides in generationConfig.thinkingConfig.
       // An account without the Claude family cannot resolve its entities at
-      // all, so the flag gates the entities too, not just the grant list.
+      // all, so the grants gate them too, not just the dashboard list.
       const entityEffort: Record<string, string> = {
         "gemini-4-hydrogen-high": "high",
-        ...(antigravityFlow.claudeModels
-          ? { "claude-sonnet-5-5-medium": "medium", "claude-opus-5-5-high": "high" }
-          : {}),
+        "gemini-3.8-flash-tiered": "medium",
+        "claude-sonnet-5-5-medium": "medium",
+        "claude-opus-5-5-high": "high",
       };
-      if (!(body.model in entityEffort)) {
+      const granted = agGrants(String(body.project));
+      if (!(body.model in entityEffort) || !granted[body.model]) {
         return Response.json({ error: { message: "Requested entity was not found." } }, { status: 404 });
       }
       if (body.request?.generationConfig?.thinkingConfig?.thinkingLevel !== entityEffort[body.model]) {

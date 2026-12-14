@@ -24,6 +24,13 @@ function splitTier(id: string): { family: string; tier: string | null } {
   return { family: id, tier: null };
 }
 
+// Google exposes some generations under a "-tiered" family name (the IDE sends
+// "gemini-3.8-flash-tiered" where older plans see "gemini-3.8-flash-high"), so
+// family comparison ignores that suffix.
+function familyKey(id: string): string {
+  return splitTier(id).family.replace(/-tiered$/, "");
+}
+
 export function rememberAntigravityGrants(connectionId: string, ids: string[]): void {
   cache.set(connectionId, { at: Date.now(), ids });
 }
@@ -82,8 +89,8 @@ export function grantAdjustedUpstream(upstream: string, grants: string[] | null)
   if (!grants || grants.length === 0) return upstream;
   const { wireModel, level } = splitEffort(upstream);
   if (grants.includes(wireModel)) return upstream;
-  const family = splitTier(wireModel).family;
-  const candidates = grants.filter((id) => id !== wireModel && splitTier(id).family === family);
+  const family = familyKey(wireModel);
+  const candidates = grants.filter((id) => id !== wireModel && familyKey(id) === family);
   if (candidates.length === 0) return upstream;
   const preference = [level, "high", "max", "xhigh", "medium", "low", "minimal"].filter(
     (tier): tier is string => !!tier
@@ -96,8 +103,10 @@ export function grantAdjustedUpstream(upstream: string, grants: string[] | null)
       break;
     }
   }
-  const tier = splitTier(pick).tier;
-  return tier ? `${pick}(${tier})` : pick;
+  // A tier-less entity ("gemini-3.8-flash-tiered") still takes the effort via
+  // thinkingConfig, so keep the requested level when the id carries none.
+  const finalLevel = splitTier(pick).tier ?? level;
+  return finalLevel ? `${pick}(${finalLevel})` : pick;
 }
 
 export async function antigravityEntityErrorMessage(
@@ -113,8 +122,8 @@ export async function antigravityEntityErrorMessage(
   if (grants.length === 0) {
     return `${message} This Antigravity account lists no granted models; check that its Cloud Code project is provisioned.`;
   }
-  const family = splitTier(wireModel).family;
-  const sameFamily = grants.filter((id) => splitTier(id).family === family);
+  const family = familyKey(wireModel);
+  const sameFamily = grants.filter((id) => familyKey(id) === family);
   if (sameFamily.length === 0) {
     return `${message} Cloud Code did not resolve “${wireModel}” because this account is granted only: ${grants.join(", ")}. No “${family}” model is granted to it yet.`;
   }

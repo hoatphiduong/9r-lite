@@ -522,7 +522,9 @@ async function attemptOnce(
     // "Requested entity was not found." says nothing about why; the account's
     // real grant list usually does (a family that was never granted, or a plan
     // that carries only some effort tiers).
+    let entityMissing = false;
     if (exec.format === "antigravity" && conn && /requested entity was not found/i.test(message)) {
+      entityMissing = true;
       const token = (exec.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
       if (token) message = await antigravityEntityErrorMessage(message, conn.id, token, exec.project ?? "", exec.model);
     }
@@ -536,6 +538,9 @@ async function attemptOnce(
       if (conn) markCooldown(conn.id, cooldownFor(upstream.status, upstream.headers.get("retry-after"), signal), message);
       return { done: false, failure: { status: upstream.status, message } };
     }
+    // Antigravity grants are per account, so another connected account may
+    // still serve this model; only the last account's message is reported.
+    if (entityMissing) return { done: false, failure: { status: upstream.status, message } };
     // Request-scoped rejection (a 4xx that is not an account fault, e.g. a model
     // the provider has turned off): the key is healthy, so no cooldown, and the
     // same target's other accounts would answer the same. A combo may still have

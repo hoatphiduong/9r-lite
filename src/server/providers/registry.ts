@@ -297,6 +297,9 @@ export const PROVIDERS: ProviderDef[] = [
     // model; the base ids resolve to whichever tier the account actually has.
     models: [
       { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", upstreamModelId: "gemini-4-hydrogen-high(high)" },
+      { id: "gemini-4-hydrogen-xhigh", label: "Gemini 4 Hydrogen (XHigh)", upstreamModelId: "gemini-4-hydrogen-xhigh(xhigh)" },
+      { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium)", upstreamModelId: "gemini-4-hydrogen-medium(medium)" },
+      { id: "gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low)", upstreamModelId: "gemini-4-hydrogen-low(low)" },
       { id: "gemini-4-carbon", label: "Gemini 4 Carbon", upstreamModelId: "gemini-4-carbon-high(high)" },
       { id: "gemini-4-argon", label: "Gemini 4 Argon", upstreamModelId: "gemini-4-argon-high(high)" },
       { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", upstreamModelId: "gemini-3.8-flash-medium(medium)" },
