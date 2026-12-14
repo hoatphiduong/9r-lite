@@ -12,11 +12,15 @@ type CliTool = {
   id: string;
   label: string;
   description: string;
+  short: string;
+  color: string;
+  install?: string;
   binary: string;
   configPath: () => string;
   format: "json" | "toml" | "env" | "manual";
   supportsApply: boolean;
   docsUrl?: string;
+  baseUrl: (origin: string) => string;
   snippet: (origin: string, key: string) => string;
   apply?: (configPath: string, origin: string, key: string) => void;
 };
@@ -44,11 +48,15 @@ const TOOLS: CliTool[] = [
     id: "claude-code",
     label: "Claude Code",
     description: "Anthropic's terminal coding agent. Uses ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN.",
+    short: "CC",
+    color: "#D97757",
+    install: "npm install -g @anthropic-ai/claude-code",
     binary: "claude",
     configPath: () => join(home(), ".claude", "settings.json"),
     format: "json",
     supportsApply: true,
     docsUrl: "https://docs.anthropic.com/en/docs/claude-code/settings",
+    baseUrl: (origin) => origin,
     snippet: (origin, key) =>
       `{
   "env": {
@@ -66,11 +74,15 @@ const TOOLS: CliTool[] = [
     id: "codex",
     label: "OpenAI Codex CLI",
     description: "OpenAI's terminal agent. Point a custom model provider at this gateway in config.toml.",
+    short: "CX",
+    color: "#10A37F",
+    install: "npm install -g @openai/codex",
     binary: "codex",
     configPath: () => join(home(), ".codex", "config.toml"),
     format: "toml",
     supportsApply: false,
     docsUrl: "https://developers.openai.com/codex",
+    baseUrl: (origin) => `${origin}/v1`,
     snippet: (origin, key) =>
       `model = "gpt-5.5"
 model_provider = "9r"
@@ -87,11 +99,15 @@ env_key = "NINE_R_API_KEY"
     id: "opencode",
     label: "OpenCode",
     description: "Open-source terminal agent. Accepts any OpenAI-compatible provider in opencode.json.",
+    short: "OC",
+    color: "#E87040",
+    install: "npm install -g opencode-ai",
     binary: "opencode",
     configPath: () => join(home(), ".config", "opencode", "opencode.json"),
     format: "json",
     supportsApply: true,
     docsUrl: "https://opencode.ai/docs/providers/",
+    baseUrl: (origin) => `${origin}/v1`,
     snippet: (origin, key) =>
       `{
   "provider": {
@@ -119,11 +135,15 @@ env_key = "NINE_R_API_KEY"
     id: "continue",
     label: "Continue",
     description: "VS Code / JetBrains assistant. Add the gateway as an OpenAI-compatible model.",
+    short: "CN",
+    color: "#7C3AED",
+    install: "Install the Continue extension from the VS Code / JetBrains marketplace",
     binary: "continue",
     configPath: () => join(home(), ".continue", "config.json"),
     format: "json",
     supportsApply: true,
     docsUrl: "https://docs.continue.dev/reference",
+    baseUrl: (origin) => `${origin}/v1`,
     snippet: (origin, key) =>
       `{
   "models": [
@@ -154,10 +174,14 @@ env_key = "NINE_R_API_KEY"
     id: "cursor",
     label: "Cursor",
     description: "Set OpenAI Base URL + API key under Settings → Models. Configured in the app, not on disk.",
+    short: "CU",
+    color: "#6B7280",
+    install: "Download Cursor from cursor.com",
     binary: "cursor",
     configPath: () => "",
     format: "manual",
     supportsApply: false,
+    baseUrl: (origin) => `${origin}/v1`,
     snippet: (origin, key) =>
       `Open Settings → Models → OpenAI API key:
   API key:    ${key}
@@ -167,10 +191,14 @@ env_key = "NINE_R_API_KEY"
     id: "cline",
     label: "Cline / Roo Code",
     description: "VS Code extensions. Choose “OpenAI Compatible” and paste the values in their settings.",
+    short: "CL",
+    color: "#10B981",
+    install: "Install the Cline extension from the VS Code marketplace",
     binary: "",
     configPath: () => "",
     format: "manual",
     supportsApply: false,
+    baseUrl: (origin) => `${origin}/v1`,
     snippet: (origin, key) =>
       `Provider:   OpenAI Compatible
   Base URL:   ${origin}/v1
@@ -181,10 +209,14 @@ env_key = "NINE_R_API_KEY"
     id: "gemini-cli",
     label: "Gemini CLI",
     description: "Google's terminal agent. Works with GEMINI_API_KEY for direct Gemini access.",
+    short: "GM",
+    color: "#4285F4",
+    install: "npm install -g @google/gemini-cli",
     binary: "gemini",
     configPath: () => join(home(), ".gemini", "settings.json"),
     format: "manual",
     supportsApply: false,
+    baseUrl: (origin) => origin,
     snippet: (origin, key) =>
       `Gemini CLI talks to Google directly; to route it through the gateway,
   keep a Gemini connection in Providers and use model refs like
@@ -198,12 +230,27 @@ function toolById(id: string): CliTool | undefined {
   return TOOLS.find((t) => t.id === id);
 }
 
-function detected(tool: CliTool): { binary: boolean; configPath: string; configExists: boolean } {
+function detected(
+  tool: CliTool,
+  origin: string
+): { binary: boolean; configPath: string; configExists: boolean; connected: boolean } {
   const configPath = tool.configPath();
+  const configExists = !!configPath && existsSync(configPath);
+  let connected = false;
+  if (configExists) {
+    try {
+      // A config counts as connected when it carries this gateway's host, so a
+      // tailscale/https switch keeps reading as connected.
+      connected = readFileSync(configPath, "utf8").includes(new URL(origin).host);
+    } catch {
+      connected = false;
+    }
+  }
   return {
     binary: tool.binary ? !!Bun.which(tool.binary) : false,
     configPath,
-    configExists: !!configPath && existsSync(configPath),
+    configExists,
+    connected,
   };
 }
 
@@ -211,19 +258,23 @@ export const cliToolsRoutes = new Hono();
 cliToolsRoutes.use("*", requireSession);
 
 cliToolsRoutes.get("/", (c) => {
+  const origin = new URL(c.req.url).origin;
   return c.json({
     items: TOOLS.map((t) => {
-      const d = detected(t);
+      const d = detected(t, origin);
       return {
         id: t.id,
         label: t.label,
         description: t.description,
+        short: t.short,
+        color: t.color,
         format: t.format,
         supportsApply: t.supportsApply,
         docsUrl: t.docsUrl ?? null,
         binaryFound: d.binary,
         configPath: d.configPath || null,
         configExists: d.configExists,
+        connected: d.connected,
       };
     }),
   });
@@ -233,14 +284,22 @@ cliToolsRoutes.get("/:id", (c) => {
   const tool = toolById(c.req.param("id"));
   if (!tool) return c.json({ error: "not_found" }, 404);
   const origin = new URL(c.req.url).origin;
+  const d = detected(tool, origin);
   return c.json({
     id: tool.id,
     label: tool.label,
     description: tool.description,
+    short: tool.short,
+    color: tool.color,
+    install: tool.install ?? null,
     format: tool.format,
     supportsApply: tool.supportsApply,
     docsUrl: tool.docsUrl ?? null,
-    ...detected(tool),
+    baseUrl: tool.baseUrl(origin),
+    binaryFound: d.binary,
+    configPath: d.configPath || null,
+    configExists: d.configExists,
+    connected: d.connected,
     snippet: tool.snippet(origin, "sk-9r-…"),
   });
 });

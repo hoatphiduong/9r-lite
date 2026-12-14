@@ -2721,6 +2721,33 @@ check("node created", node.status === 201, node.data);
   check("session survives import", after.data?.authenticated === true, after.data);
 }
 
+// ---------------------------------------------------------------- cli tools
+
+const cliToolsList = await json("/api/cli-tools", { cookie });
+check(
+  "cli tools list carries status fields",
+  cliToolsList.status === 200 &&
+    Array.isArray(cliToolsList.data?.items) &&
+    cliToolsList.data.items.length >= 7 &&
+    cliToolsList.data.items.every(
+      (t: any) => typeof t.short === "string" && typeof t.color === "string" && typeof t.connected === "boolean"
+    ),
+  cliToolsList.data?.items?.map((t: any) => t.id)
+);
+
+const claudeToolDetail = await json("/api/cli-tools/claude-code", { cookie });
+check(
+  "cli tool detail exposes endpoint and install",
+  claudeToolDetail.status === 200 &&
+    String(claudeToolDetail.data?.baseUrl).startsWith("http") &&
+    typeof claudeToolDetail.data?.install === "string" &&
+    typeof claudeToolDetail.data?.snippet === "string",
+  claudeToolDetail.data
+);
+
+const unknownTool = await json("/api/cli-tools/nope", { cookie });
+check("unknown cli tool 404s", unknownTool.status === 404, unknownTool.status);
+
 // cleanup e2e artifacts (combos first: a pinned connection cannot be deleted)
 if (comboId) await json(`/api/combos/${comboId}`, { method: "DELETE", cookie });
 if (offComboId) await json(`/api/combos/${offComboId}`, { method: "DELETE", cookie });

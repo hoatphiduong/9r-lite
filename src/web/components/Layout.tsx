@@ -95,8 +95,10 @@ export default function Layout({ onLoggedOut }: { onLoggedOut: () => void }) {
   const location = useLocation();
   const navigate = useNavigate();
 
-  const last = location.pathname.split("/").filter(Boolean).pop() || "endpoint";
-  const title = TITLES[last] || "Endpoint";
+  const parts = location.pathname.split("/").filter(Boolean);
+  const last = parts.pop() || "endpoint";
+  const parent = parts.pop() || "";
+  const title = TITLES[last] || TITLES[parent] || "Endpoint";
 
   const cycleTheme = () => setMode(mode === "light" ? "dark" : mode === "dark" ? "system" : "light");
   const ThemeIcon = resolved === "dark" ? Moon : mode === "system" ? Monitor : Sun;

@@ -374,12 +374,19 @@ export type CliToolItem = {
   id: string;
   label: string;
   description: string;
+  short: string;
+  color: string;
   format: "json" | "toml" | "env" | "manual";
   supportsApply: boolean;
   docsUrl: string | null;
   binaryFound: boolean;
   configPath: string | null;
   configExists: boolean;
+  connected: boolean;
 };
 
-export type CliToolDetail = CliToolItem & { snippet: string };
+export type CliToolDetail = CliToolItem & {
+  install: string | null;
+  baseUrl: string;
+  snippet: string;
+};

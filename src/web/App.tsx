@@ -100,6 +100,7 @@ function Dashboard() {
           <Route path="/dashboard/quota" element={<Quota />} />
           <Route path="/dashboard/token-saver" element={<TokenSaver />} />
           <Route path="/dashboard/cli-tools" element={<CliTools />} />
+          <Route path="/dashboard/cli-tools/:id" element={<CliTools />} />
           <Route path="/dashboard/settings" element={<Settings />} />
           <Route path="*" element={<Navigate to="/dashboard/endpoint" replace />} />
         </Route>
