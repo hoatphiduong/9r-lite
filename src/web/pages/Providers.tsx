@@ -219,7 +219,7 @@ export default function Providers() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `9r-lite-provider-keys-${new Date().toISOString().slice(0, 10)}.${format}`;
+    link.download = `9deep-seek-provider-keys-${new Date().toISOString().slice(0, 10)}.${format}`;
     link.click();
     URL.revokeObjectURL(url);
   };

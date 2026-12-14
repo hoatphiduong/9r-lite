@@ -103,12 +103,12 @@ for (const conn of existing.data?.items ?? []) {
     conn.name === "E2E hanging upstream" ||
     conn.name === "E2E exhausted quota upstream" ||
     conn.name === "E2E rate limited upstream" ||
-    conn.name === "E2E anthropic" ||
+    conn.name === "E2E coarena overrides" ||
     conn.name === "E2E sticky B" ||
     conn.name === "E2E pinned B" ||
     conn.name === "E2E vendor A" ||
     conn.name === "E2E vendor B" ||
-    ["claude", "codex", "kiro", "antigravity", "free-pi"].includes(conn.provider)
+    conn.provider === "free-pi"
   ) {
     await json(`/api/connections/${conn.id}`, { method: "DELETE", cookie });
   }
@@ -715,49 +715,6 @@ check("aborted stream recorded", abortedRow?.status === "aborted", abortedRow);
   check("count_tokens estimates", count.status === 200 && count.data?.input_tokens > 0, count.data);
 }
 
-// ---------------------------------------------------------------- M1: anthropic upstream
-const anth = await json("/api/connections", {
-  method: "POST",
-  cookie,
-  body: JSON.stringify({
-    provider: "anthropic",
-    name: "E2E anthropic",
-    baseUrl: `${MOCK_BASE}/v1/messages`,
-    apiKey: "test-key",
-  }),
-});
-check("anthropic connection created", anth.status === 201, anth.data);
-
-{
-  const routed = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({ model: "anthropic/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
-  });
-  check(
-    "openai client → anthropic upstream",
-    routed.status === 200 && routed.data?.choices?.[0]?.message?.content === "pong-claude",
-    routed.data
-  );
-
-  const routedStream = await fetch(`${BASE}/v1/messages`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({
-      model: "anthropic/claude-sonnet-5-5",
-      max_tokens: 64,
-      stream: true,
-      messages: [{ role: "user", content: "ping" }],
-    }),
-  });
-  const routedStreamText = await routedStream.text();
-  check(
-    "claude client → anthropic upstream SSE",
-    routedStream.status === 200 && routedStreamText.includes("pong-claude") && routedStreamText.includes("message_stop"),
-    routedStreamText.slice(0, 300)
-  );
-}
-
 // ---------------------------------------------------------------- M1: alias + combo fallback
 let comboId = "";
 let failNodeId = "";
@@ -955,795 +912,16 @@ let offComboId = "";
   );
 }
 
-// ---------------------------------------------------------------- M2: codex OAuth (code flow + forced refresh)
-let codexChats = 0;
-{
-  const providers = await json("/api/providers", { cookie });
-  const byId = new Map<string, any>((providers.data?.items ?? []).map((p: any) => [p.id, p] as [string, any]));
-  check(
-    "codex/kiro/antigravity executable with oauth",
-    ["codex", "kiro", "antigravity"].every(
-      (id) => byId.get(id)?.executable === true && byId.get(id)?.oauth?.available === true
-    ),
-    ["codex", "kiro", "antigravity"].map((id) => byId.get(id))
-  );
-
-  const start = await json("/api/oauth/codex/start", { method: "POST", cookie });
-  check("codex oauth start issues authorize url", start.status === 200 && typeof start.data?.url === "string", start.data);
-  check(
-    "codex oauth redirects to the CLI loopback callback",
-    start.data?.loopback === true &&
-      String(start.data?.redirectUri).startsWith("http://localhost:") &&
-      String(start.data?.redirectUri).endsWith("/auth/callback"),
-    start.data
-  );
-  const authorize = await fetch(start.data.url, { redirect: "manual" });
-  const redirectTo = authorize.headers.get("location") ?? "";
-  check(
-    "mock authorize redirects to the loopback callback",
-    authorize.status === 302 && redirectTo.startsWith(start.data.redirectUri),
-    { status: authorize.status, redirectTo }
-  );
-  const callback = await fetch(redirectTo);
-  const callbackText = await callback.text();
-  check(
-    "codex loopback callback completes",
-    callback.status === 200 && callbackText.includes("Signed in"),
-    { status: callback.status, body: callbackText.slice(0, 200) }
-  );
-  const oauthStatusRes = await json(`/api/oauth/codex/status?state=${encodeURIComponent(start.data.state)}`, { cookie });
-  check("codex oauth status ok", oauthStatusRes.data?.status === "ok", oauthStatusRes.data);
-
-  const codexModels = await json(`/api/connections/${oauthStatusRes.data?.connectionId}/models`, { cookie });
-  const codexIds = (codexModels.data?.items ?? []).map((m: any) => m.id);
-  check(
-    "codex model sync returns the built-in catalog",
-    codexModels.status === 200 &&
-      ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"].every((id) => codexIds.includes(id)),
-    codexModels.data
-  );
-
-  // expires_in was 300s, so the executor had to refresh before the first call;
-  // the mock only accepts the refreshed bearer.
-  const chat = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({
-      model: "codex/gpt-6.2-sol",
-      messages: [
-        { role: "system", content: "Be brief." },
-        { role: "user", content: "ping" },
-      ],
-    }),
-  });
-  check("codex chat JSON aggregated", chat.status === 200 && chat.data?.choices?.[0]?.message?.content === "pong-codex", chat.data);
-  check(
-    "codex usage carried",
-    chat.data?.usage?.prompt_tokens === 7 && chat.data?.usage?.completion_tokens === 2 && chat.data?.usage?.prompt_tokens_details?.cached_tokens === 1,
-    chat.data?.usage
-  );
-  if (chat.status === 200) codexChats++;
-
-  const streamRes = await fetch(`${BASE}/v1/chat/completions`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({
-      model: "codex/gpt-6.2-sol",
-      stream: true,
-      messages: [
-        { role: "system", content: "Be brief." },
-        { role: "user", content: "ping" },
-      ],
-    }),
-  });
-  const streamText = await streamRes.text();
-  check(
-    "codex SSE stream",
-    streamRes.status === 200 && streamText.includes("pong-") && streamText.includes("codex") && streamText.includes("[DONE]"),
-    streamText.slice(0, 300)
-  );
-  if (streamRes.status === 200) codexChats++;
-
-  const claudeSurface = await json("/v1/messages", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({
-      model: "codex/gpt-6.2-sol",
-      max_tokens: 64,
-      system: "Be brief.",
-      messages: [{ role: "user", content: "ping" }],
-    }),
-  });
-  check(
-    "claude client → codex upstream",
-    claudeSurface.status === 200 && claudeSurface.data?.content?.[0]?.text === "pong-codex",
-    claudeSurface.data
-  );
-  if (claudeSurface.status === 200) codexChats++;
-}
-
-// ---------------------------------------------------------------- M2: kiro device flow
-{
-  const device = await json("/api/oauth/kiro/start", { method: "POST", cookie });
-  check(
-    "kiro device start",
-    device.status === 200 && device.data?.flow === "device" && typeof device.data?.deviceCode === "string",
-    device.data
-  );
-  const poll = await json("/api/oauth/kiro/poll", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ deviceCode: device.data.deviceCode }),
-  });
-  check("kiro device poll connects", poll.data?.status === "ok" && typeof poll.data?.connectionId === "string", poll.data);
-
-  const chat = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({
-      model: "kiro/claude-opus-5-5",
-      messages: [
-        { role: "system", content: "Be brief." },
-        { role: "user", content: "ping" },
-      ],
-    }),
-  });
-  check("kiro chat JSON aggregated", chat.status === 200 && chat.data?.choices?.[0]?.message?.content === "pong-kiro", chat.data);
-  check("kiro usage carried", chat.data?.usage?.prompt_tokens === 5 && chat.data?.usage?.completion_tokens === 2, chat.data?.usage);
-}
-
-// ---------------------------------------------------------------- M4: minimax code device flow (PKCE, user-code polls)
-{
-  const providers = await json("/api/providers", { cookie });
-  const mm = (providers.data?.items ?? []).find((p: any) => p.id === "minimax-code-global");
-  check(
-    "minimax code executable with device oauth",
-    mm?.executable === true && mm?.oauth?.kind === "device" && mm?.oauth?.available === true,
-    mm
-  );
-
-  const device = await json("/api/oauth/minimax-code-global/start", { method: "POST", cookie });
-  check(
-    "minimax device start polls by user code",
-    device.status === 200 &&
-      device.data?.flow === "device" &&
-      device.data?.userCode === "MM-CODE-1" &&
-      device.data?.deviceCode === "MM-CODE-1",
-    device.data
-  );
-
-  const pendingPoll = await json("/api/oauth/minimax-code-global/poll", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ deviceCode: device.data.deviceCode }),
-  });
-  check("minimax poll reports pending envelope", pendingPoll.status === 200 && pendingPoll.data?.status === "pending", pendingPoll.data);
-
-  const poll = await json("/api/oauth/minimax-code-global/poll", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ deviceCode: device.data.deviceCode }),
-  });
-  check("minimax poll connects", poll.data?.status === "ok" && typeof poll.data?.connectionId === "string", poll.data);
-
-  // expires_in was 300s: the first request must refresh with scope+audience;
-  // the mock spends refresh-mm-1 and only accepts the rotated bearer.
-  const chat = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({
-      model: "minimax-code-global/MiniMax-M3",
-      messages: [
-        { role: "system", content: "Be brief." },
-        { role: "user", content: "ping" },
-      ],
-    }),
-  });
-  check("minimax chat JSON aggregated", chat.status === 200 && chat.data?.choices?.[0]?.message?.content === "pong-minimax", chat.data);
-  check(
-    "minimax usage carried",
-    chat.data?.usage?.prompt_tokens === 7 && chat.data?.usage?.completion_tokens === 2,
-    chat.data?.usage
-  );
-
-  const streamRes = await fetch(`${BASE}/v1/chat/completions`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({
-      model: "minimax-code-global/MiniMax-M3",
-      stream: true,
-      messages: [
-        { role: "system", content: "Be brief." },
-        { role: "user", content: "ping" },
-      ],
-    }),
-  });
-  const streamText = await streamRes.text();
-  check(
-    "minimax SSE stream",
-    streamRes.status === 200 && streamText.includes("pong-minimax") && streamText.includes("[DONE]"),
-    streamText.slice(0, 300)
-  );
-
-  const claudeSurface = await json("/v1/messages", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({
-      model: "minimax-code-global/MiniMax-M3",
-      max_tokens: 64,
-      system: "Be brief.",
-      messages: [{ role: "user", content: "ping" }],
-    }),
-  });
-  check(
-    "claude client → minimax upstream",
-    claudeSurface.status === 200 && claudeSurface.data?.content?.[0]?.text === "pong-minimax",
-    claudeSurface.data
-  );
-
-  const modelsSync = await json(`/api/connections/${poll.data.connectionId}/models`, { cookie });
-  const synced = (modelsSync.data?.items ?? []).map((m: any) => m.id);
-  check(
-    "minimax model sync reads providers shape",
-    modelsSync.status === 200 && synced.includes("MiniMax-M3") && synced.includes("MiniMax-M2.7"),
-    synced
-  );
-
-  // Quota: signed account API (identity, membership, plan windows, credits
-  // ledger). The mock verifies yy and x-signature on every call.
-  const quotaRefresh = await json("/api/usage/quota/refresh", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ id: poll.data.connectionId }),
-  });
-  check(
-    "minimax quota refresh reads the account API",
-    quotaRefresh.status === 200 && quotaRefresh.data?.synced === 1 && quotaRefresh.data?.failed === 0,
-    quotaRefresh.data
-  );
-
-  const quotaList = await json("/api/usage/quota", { cookie });
-  const mmQuota = (quotaList.data?.items ?? []).find((i: any) => i.id === poll.data.connectionId);
-  const mmWindows = (mmQuota?.providerQuota?.windows ?? []).map((w: any) => w.label);
-  check(
-    "minimax quota windows: plan + credits",
-    mmQuota?.quotaSupported === true &&
-      mmQuota?.providerQuota?.error === null &&
-      mmWindows.includes("5 hours") &&
-      mmWindows.includes("7 days") &&
-      mmWindows.includes("Credits"),
-    mmQuota?.providerQuota
-  );
-  check(
-    "minimax quota plan label",
-    String(mmQuota?.providerQuota?.plan ?? "").includes("Token Plan Max") &&
-      String(mmQuota?.providerQuota?.plan ?? "").includes("12.5"),
-    mmQuota?.providerQuota?.plan
-  );
-  const creditsWin = (mmQuota?.providerQuota?.windows ?? []).find((w: any) => w.id === "credits");
-  check(
-    "minimax credits window shows burn and expiry",
-    Math.round(creditsWin?.usedPercent ?? -1) === 25 && creditsWin?.resetsAt > Date.now(),
-    creditsWin
-  );
-
-  // Daily check-in: panel read, claim, second run sees today already done.
-  const claim = await json("/api/usage/checkin", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ id: poll.data.connectionId }),
-  });
-  check(
-    "minimax daily check-in claims",
-    claim.status === 200 && claim.data?.outcome === "claimed" && claim.data?.credit === 5 && claim.data?.streak === 4,
-    claim.data
-  );
-  const claimAgain = await json("/api/usage/checkin", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ id: poll.data.connectionId }),
-  });
-  check(
-    "minimax check-in is idempotent",
-    claimAgain.status === 200 && claimAgain.data?.outcome === "done" && claimAgain.data?.streak === 4,
-    claimAgain.data
-  );
-  const afterCheckin = await json("/api/usage/quota", { cookie });
-  const mmAfter = (afterCheckin.data?.items ?? []).find((i: any) => i.id === poll.data.connectionId);
-  check(
-    "minimax check-in state persisted",
-    mmAfter?.checkin?.outcome === "done" && mmAfter?.checkin?.streak === 4 && mmAfter?.checkin?.nextAt > Date.now(),
-    mmAfter?.checkin
-  );
-  const checkinUnknown = await json("/api/usage/checkin", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ id: "no-such-connection" }),
-  });
-  check("check-in rejects unknown connection", checkinUnknown.status === 404, checkinUnknown.data);
-}
-
-// ---------------------------------------------------------------- M2: antigravity (project via loadCodeAssist)
-{
-  const start = await json("/api/oauth/antigravity/start", { method: "POST", cookie });
-  check("antigravity oauth start", start.status === 200 && typeof start.data?.url === "string", start.data);
-  check(
-    "antigravity oauth redirects to a localhost callback",
-    start.data?.loopback === true && String(start.data?.redirectUri).startsWith("http://localhost:"),
-    start.data
-  );
-  const authorize = await fetch(start.data.url, { redirect: "manual" });
-  const redirectTo = authorize.headers.get("location") ?? "";
-  check(
-    "mock authorize redirects to the antigravity loopback callback",
-    authorize.status === 302 && redirectTo.startsWith(start.data.redirectUri),
-    { status: authorize.status, redirectTo }
-  );
-  const callback = await fetch(redirectTo);
-  const callbackText = await callback.text();
-  check(
-    "antigravity loopback callback completes",
-    callback.status === 200 && callbackText.includes("Signed in"),
-    { status: callback.status, body: callbackText.slice(0, 200) }
-  );
-
-  // The same loopback flow when the sign-in browser runs on another machine:
-  // the user pastes the callback URL from the address bar instead.
-  const startPaste = await json("/api/oauth/antigravity/start", { method: "POST", cookie });
-  check("antigravity oauth start for pasted callback", startPaste.status === 200 && typeof startPaste.data?.url === "string", startPaste.data);
-  const authorizePaste = await fetch(startPaste.data.url, { redirect: "manual" });
-  const pasteUrl = authorizePaste.headers.get("location") ?? "";
-  check(
-    "mock authorize redirects to a paste-ready callback URL",
-    authorizePaste.status === 302 && pasteUrl.startsWith(startPaste.data.redirectUri) && pasteUrl.includes("code="),
-    { status: authorizePaste.status, pasteUrl: pasteUrl.slice(0, 120) }
-  );
-  const pasteBad = await json("/api/oauth/antigravity/complete", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ url: "not a url" }),
-  });
-  check("pasted callback rejects a non-URL", pasteBad.status === 400, pasteBad.data);
-  const paste = await json("/api/oauth/antigravity/complete", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ url: pasteUrl }),
-  });
-  check(
-    "pasted callback completes the sign-in without a loopback hit",
-    paste.status === 200 && paste.data?.ok === true && typeof paste.data?.connectionId === "string",
-    paste.data
-  );
-  const pasteAgain = await json("/api/oauth/antigravity/complete", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ url: pasteUrl }),
-  });
-  check(
-    "pasting the same callback URL again replays the connection",
-    pasteAgain.status === 200 && pasteAgain.data?.connectionId === paste.data?.connectionId,
-    pasteAgain.data
-  );
-  const pasteAfterLoopback = await json("/api/oauth/antigravity/complete", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ url: redirectTo }),
-  });
-  check(
-    "pasting a URL the loopback listener already completed replays the connection",
-    pasteAfterLoopback.status === 200 && pasteAfterLoopback.data?.ok === true && typeof pasteAfterLoopback.data?.connectionId === "string",
-    pasteAfterLoopback.data
-  );
-  const pasteState = new URL(pasteUrl).searchParams.get("state") ?? "";
-  const storedOutcome = db
-    .query("SELECT connection_id FROM oauth_outcomes WHERE state = ?")
-    .get(pasteState) as { connection_id: string | null } | null;
-  check(
-    "spent oauth state keeps its outcome in the database across restarts",
-    storedOutcome?.connection_id === paste.data?.connectionId,
-    storedOutcome
-  );
-  const pastedStatus = await json(`/api/oauth/antigravity/status?state=${encodeURIComponent(pasteState)}`, { cookie });
-  check("oauth status of a pasted sign-in reads ok", pastedStatus.data?.status === "ok", pastedStatus.data);
-  const staleUrl = new URL(pasteUrl);
-  staleUrl.searchParams.set("state", "state-from-an-older-attempt");
-  const pasteStale = await json("/api/oauth/antigravity/complete", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ url: staleUrl.toString() }),
-  });
-  check(
-    "pasting a callback from another attempt explains the mismatch",
-    pasteStale.status === 400 && String(pasteStale.data?.message).includes("does not belong to the current sign-in"),
-    pasteStale.data
-  );
-  const staleStatus = await json("/api/oauth/antigravity/status?state=state-from-an-older-attempt", { cookie });
-  check("oauth status of an unknown state reads expired", staleStatus.data?.status === "expired", staleStatus.data);
-
-  const agConn = db
-    .query("SELECT data FROM provider_connections WHERE provider = 'antigravity' LIMIT 1")
-    .get() as { data: string } | null;
-  check("antigravity project stored", !!agConn && JSON.parse(agConn.data).project === "mock-project", agConn && JSON.parse(agConn.data));
-
-  const chat = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({ model: "antigravity/gemini-4-hydrogen", messages: [{ role: "user", content: "ping" }] }),
-  });
-  check(
-    "antigravity chat JSON aggregated",
-    chat.status === 200 && chat.data?.choices?.[0]?.message?.content === "pong-antigravity",
-    chat.data
-  );
-  check(
-    "antigravity usage carried",
-    chat.data?.usage?.prompt_tokens === 6 && chat.data?.usage?.completion_tokens === 2 && chat.data?.usage?.prompt_tokens_details?.cached_tokens === 1,
-    chat.data?.usage
-  );
-
-  const chatClaude = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({ model: "antigravity/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
-  });
-  check(
-    "antigravity claude chat resolves the entity",
-    chatClaude.status === 200 && chatClaude.data?.choices?.[0]?.message?.content === "pong-antigravity",
-    chatClaude.data
-  );
-  check(
-    "antigravity claude chat labels the trajectory",
-    chatClaude.data?.usage?.prompt_tokens === 6,
-    chatClaude.data?.usage
-  );
-
-  // Plans grant individual effort tiers: this mock account has Opus only at
-  // high, so the base id (medium) must resolve to the granted tier.
-  const chatOpus = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({ model: "antigravity/claude-opus-5-5", messages: [{ role: "user", content: "ping" }] }),
-  });
-  check(
-    "antigravity base claude id routes to the granted effort tier",
-    chatOpus.status === 200 && chatOpus.data?.choices?.[0]?.message?.content === "pong-antigravity",
-    chatOpus.data
-  );
-
-  // The same account without the Claude family: the opaque Cloud Code 404 must
-  // be answered with the account's real grant list.
-  await fetch(`${MOCK_BASE}/__ag-claude`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ enabled: false }),
-  });
-  const chatUngranted = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({ model: "antigravity/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
-  });
-  const ungrantedMessage = String(chatUngranted.data?.error?.message ?? "");
-  check(
-    "an ungranted claude family error names the granted models",
-    chatUngranted.status === 404 &&
-      ungrantedMessage.includes("Requested entity was not found") &&
-      ungrantedMessage.includes("gemini-4-argon-high") &&
-      !ungrantedMessage.includes("chat_20706"),
-    chatUngranted.data
-  );
-  // Newer projects list some generations under a "-tiered" entity name; the
-  // catalog id must resolve onto it and the effort rides along.
-  const chatTiered = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({ model: "antigravity/gemini-3.8-flash", messages: [{ role: "user", content: "ping" }] }),
-  });
-  check(
-    "antigravity tiered entity families adapt the configured id",
-    chatTiered.status === 200 && chatTiered.data?.choices?.[0]?.message?.content === "pong-antigravity",
-    chatTiered.data
-  );
-  // Qoder and MCP bridges send full JSON Schema in tool parameters; Cloud Code
-  // rejects keywords its Schema proto does not define, so they are stripped.
-  const chatTools = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({
-      model: "antigravity/gemini-4-hydrogen",
-      messages: [{ role: "user", content: "ping" }],
-      tools: [
-        {
-          type: "function",
-          function: {
-            name: "read_file",
-            description: "Read a file",
-            parameters: {
-              $schema: "http://json-schema.org/draft-07/schema#",
-              type: "object",
-              additionalProperties: false,
-              properties: { path: { type: "string" } },
-              required: ["path"],
-            },
-          },
-        },
-      ],
-    }),
-  });
-  check(
-    "antigravity chat accepts Qoder-style tool schemas",
-    chatTools.status === 200 && chatTools.data?.choices?.[0]?.message?.content === "pong-antigravity",
-    chatTools.data
-  );
-  await fetch(`${MOCK_BASE}/__ag-claude`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ enabled: true }),
-  });
-
-  // 9router parity: an account that never ran the Antigravity IDE has no Cloud
-  // Code project, so the sign-in has to provision one through onboardUser.
-  const modeSwitch = await fetch(`${MOCK_BASE}/__ag-mode`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ mode: "onboard" }),
-  });
-  check("mock switches to the no-project account", modeSwitch.status === 200, modeSwitch.status);
-  const startOnboard = await json("/api/oauth/antigravity/start", { method: "POST", cookie });
-  const authorizeOnboard = await fetch(startOnboard.data.url, { redirect: "manual" });
-  const onboardRedirect = authorizeOnboard.headers.get("location") ?? "";
-  check(
-    "onboarding sign-in reaches the loopback callback",
-    authorizeOnboard.status === 302 && onboardRedirect.startsWith(startOnboard.data.redirectUri),
-    { status: authorizeOnboard.status, onboardRedirect: onboardRedirect.slice(0, 120) }
-  );
-  const onboardCallback = await fetch(onboardRedirect);
-  check("onboarding sign-in completes", onboardCallback.status === 200, onboardCallback.status);
-  const onboardState = new URL(onboardRedirect).searchParams.get("state") ?? "";
-  const onboardOutcome = db
-    .query("SELECT connection_id, error FROM oauth_outcomes WHERE state = ?")
-    .get(onboardState) as { connection_id: string | null; error: string | null } | null;
-  const onboardConn = onboardOutcome?.connection_id
-    ? (db
-        .query("SELECT data, test_status, last_error FROM provider_connections WHERE id = ?")
-        .get(onboardOutcome.connection_id) as { data: string; test_status: string; last_error: string | null } | null)
-    : null;
-  const onboardData = onboardConn ? JSON.parse(onboardConn.data) : {};
-  check(
-    "a project-less account is onboarded instead of rejected",
-    !!onboardConn &&
-      onboardConn.test_status === "ok" &&
-      onboardData.project === "onboard-project" &&
-      onboardData.account === "ag-user@example.com",
-    { outcome: onboardOutcome, status: onboardConn?.test_status, data: onboardData }
-  );
-  const agStats = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
-  check("onboarding called onboardUser once", agStats.antigravityOnboardCalls === 1, agStats.antigravityOnboardCalls);
-  await fetch(`${MOCK_BASE}/__ag-mode`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ mode: "ready" }),
-  });
-
-  const agFirst = db
-    .query("SELECT id FROM provider_connections WHERE provider = 'antigravity' ORDER BY created_at ASC LIMIT 1")
-    .get() as { id: string } | null;
-  const quotaRefresh = await json("/api/usage/quota/refresh", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ id: agFirst?.id }),
-  });
-  check("antigravity quota refresh reads the summary", quotaRefresh.data?.synced === 1, quotaRefresh.data);
-  const quotaList = await json("/api/usage/quota", { cookie });
-  const agItem = (quotaList.data?.items ?? []).find((i: any) => i.id === agFirst?.id);
-  const agWindows = agItem?.providerQuota?.windows ?? [];
-  check(
-    "antigravity quota shows 5h and weekly family windows",
-    agWindows.length === 3 &&
-      agWindows.some((w: any) => w.label === "Gemini 4 Argon (5h)" && w.usedPercent === 50) &&
-      agWindows.some((w: any) => w.label === "Gemini 4 Argon (Weekly)" && w.usedPercent === 10) &&
-      agWindows.some((w: any) => w.label === "Claude & GPT (5h)" && w.usedPercent === 100),
-    agWindows
-  );
-  check("antigravity quota plan comes from loadCodeAssist", agItem?.providerQuota?.plan === "Pro", agItem?.providerQuota);
-
-  // A Pro account the Claude family is not granted to yet: available models
-  // carry no claude entries, so the summary's Claude bucket must stay hidden.
-  await fetch(`${MOCK_BASE}/__ag-claude`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ enabled: false }),
-  });
-  await json("/api/usage/quota/refresh", { method: "POST", cookie, body: JSON.stringify({ id: agFirst?.id }) });
-  const noClaudeList = await json("/api/usage/quota", { cookie });
-  const noClaudeItem = (noClaudeList.data?.items ?? []).find((i: any) => i.id === agFirst?.id);
-  const noClaudeWindows = noClaudeItem?.providerQuota?.windows ?? [];
-  check(
-    "antigravity hides families the account has no models for",
-    noClaudeWindows.length === 2 && noClaudeWindows.every((w: any) => !String(w.label).includes("Claude")),
-    noClaudeWindows
-  );
-  const grantedNote = String(noClaudeItem?.providerQuota?.note ?? "");
-  check(
-    "antigravity quota note lists the granted models",
-    /Granted models: .*gemini-4-argon-high/.test(grantedNote) && !grantedNote.includes("chat_20706"),
-    grantedNote
-  );
-  // Grants are per account: when the first account lacks the family, the chat
-  // must fall through to the connected account that is granted it.
-  const chatFallthrough = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({ model: "antigravity/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
-  });
-  check(
-    "a chat falls through to the antigravity account granted the model",
-    chatFallthrough.status === 200 && chatFallthrough.data?.choices?.[0]?.message?.content === "pong-antigravity",
-    chatFallthrough.data
-  );
-  await Bun.sleep(200);
-  const fallthroughRow = db
-    .query("SELECT connection_id FROM usage_history ORDER BY id DESC LIMIT 1")
-    .get() as { connection_id: string | null } | null;
-  check(
-    "the fallthrough chat is served by the account that holds the grant",
-    !!onboardOutcome?.connection_id && fallthroughRow?.connection_id === onboardOutcome.connection_id,
-    { served: fallthroughRow, onboard: onboardOutcome?.connection_id }
-  );
-  await fetch(`${MOCK_BASE}/__ag-claude`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ enabled: true }),
-  });
-
-  // A sign-in Google refuses to provision keeps the account (project-less,
-  // test_status failed); chat-time healing must resolve and persist the
-  // project instead of failing until a manual reconnect.
-  await fetch(`${MOCK_BASE}/__ag-mode`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ mode: "refuse" }),
-  });
-  const startRefused = await json("/api/oauth/antigravity/start", { method: "POST", cookie });
-  const authorizeRefused = await fetch(startRefused.data.url, { redirect: "manual" });
-  const refusedRedirect = authorizeRefused.headers.get("location") ?? "";
-  const refusedCallback = await fetch(refusedRedirect);
-  check("a refused onboarding still completes the sign-in", refusedCallback.status === 200, refusedCallback.status);
-  const refusedState = new URL(refusedRedirect).searchParams.get("state") ?? "";
-  const refusedOutcome = db
-    .query("SELECT connection_id, error FROM oauth_outcomes WHERE state = ?")
-    .get(refusedState) as { connection_id: string | null; error: string | null } | null;
-  const refusedConnRow = refusedOutcome?.connection_id
-    ? (db
-        .query("SELECT data, test_status, last_error FROM provider_connections WHERE id = ?")
-        .get(refusedOutcome.connection_id) as { data: string; test_status: string; last_error: string | null } | null)
-    : null;
-  check(
-    "a project-less sign-in keeps the account for a later retry",
-    !!refusedConnRow &&
-      refusedConnRow.test_status === "failed" &&
-      !JSON.parse(refusedConnRow.data).project &&
-      /Cloud Code project/.test(String(refusedConnRow.last_error)),
-    { outcome: refusedOutcome, conn: refusedConnRow }
-  );
-  if (refusedOutcome?.connection_id) {
-    await fetch(`${MOCK_BASE}/__ag-mode`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ mode: "ready" }),
-    });
-    // Pin routing to the project-less account: every other one steps aside.
-    const rwAg = new Database(join(DATA_DIR, "9r-lite.sqlite"));
-    rwAg.run("UPDATE provider_connections SET is_active = 0 WHERE provider = 'antigravity' AND id != ?", [
-      refusedOutcome.connection_id,
-    ]);
-    rwAg.close();
-    const loadCallsBefore = ((await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any).antigravityLoadCalls;
-    const healed = await json("/v1/chat/completions", {
-      method: "POST",
-      headers: { authorization: `Bearer ${plaintextKey}` },
-      body: JSON.stringify({ model: "antigravity/gemini-4-hydrogen", messages: [{ role: "user", content: "ping" }] }),
-    });
-    check(
-      "a project-less account is provisioned on first chat use",
-      healed.status === 200 && healed.data?.choices?.[0]?.message?.content === "pong-antigravity",
-      healed.data
-    );
-    await Bun.sleep(200);
-    const healedRow = db
-      .query("SELECT connection_id FROM usage_history ORDER BY id DESC LIMIT 1")
-      .get() as { connection_id: string | null } | null;
-    check(
-      "the healed account serves the chat",
-      healedRow?.connection_id === refusedOutcome.connection_id,
-      { served: healedRow, healed: refusedOutcome.connection_id }
-    );
-    const healedConn = db
-      .query("SELECT data, test_status, last_error FROM provider_connections WHERE id = ?")
-      .get(refusedOutcome.connection_id) as { data: string; test_status: string; last_error: string | null } | null;
-    const healedStats = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
-    check(
-      "the provisioned project is persisted and marked healthy",
-      !!healedConn &&
-        JSON.parse(healedConn.data).project === "mock-project" &&
-        healedConn.test_status === "ok" &&
-        healedConn.last_error === null &&
-        healedStats.antigravityLoadCalls === loadCallsBefore + 1,
-      { conn: healedConn, loadCalls: { before: loadCallsBefore, after: healedStats.antigravityLoadCalls } }
-    );
-    const healedAgain = await json("/v1/chat/completions", {
-      method: "POST",
-      headers: { authorization: `Bearer ${plaintextKey}` },
-      body: JSON.stringify({ model: "antigravity/gemini-4-hydrogen", messages: [{ role: "user", content: "ping" }] }),
-    });
-    check(
-      "the healed account keeps serving without re-provisioning",
-      healedAgain.status === 200 &&
-        ((await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any).antigravityLoadCalls === healedStats.antigravityLoadCalls,
-      healedAgain.data
-    );
-    const rwAgRestore = new Database(join(DATA_DIR, "9r-lite.sqlite"));
-    rwAgRestore.run("UPDATE provider_connections SET is_active = 1 WHERE provider = 'antigravity'");
-    rwAgRestore.close();
-  }
-
-  // One account that cannot be prepared must not mask another account's real
-  // answer about the model: the grant list explains the 404, the local 502 is
-  // just one broken connection.
-  await fetch(`${MOCK_BASE}/__ag-claude`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ enabled: false }),
-  });
-  await fetch(`${MOCK_BASE}/__ag-mode`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ mode: "refuse" }),
-  });
-  const unmaskedSink = new Database(join(DATA_DIR, "9r-lite.sqlite"));
-  // The onboarding account always holds Claude in the mock; step it aside so
-  // the only possible outcomes are grant 404s and the broken prep.
-  unmaskedSink.run("UPDATE provider_connections SET is_active = 0 WHERE id = ?", [onboardOutcome?.connection_id ?? ""]);
-  unmaskedSink.close();
-  const startUnhealed = await json("/api/oauth/antigravity/start", { method: "POST", cookie });
-  const authorizeUnhealed = await fetch(startUnhealed.data.url, { redirect: "manual" });
-  const unhealedCallback = await fetch(authorizeUnhealed.headers.get("location") ?? "");
-  check("a second refused sign-in completes", unhealedCallback.status === 200, unhealedCallback.status);
-  const masked = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({ model: "antigravity/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
-  });
-  const maskedMessage = String(masked.data?.error?.message ?? "");
-  check(
-    "a broken account does not mask another account's grant message",
-    masked.status === 404 && /granted only/.test(maskedMessage) && !/Cloud Code project/.test(maskedMessage),
-    { status: masked.status, maskedMessage }
-  );
-  const unmaskedRestore = new Database(join(DATA_DIR, "9r-lite.sqlite"));
-  unmaskedRestore.run("UPDATE provider_connections SET is_active = 1 WHERE id = ?", [onboardOutcome?.connection_id ?? ""]);
-  unmaskedRestore.close();
-  await fetch(`${MOCK_BASE}/__ag-claude`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ enabled: true }),
-  });
-  await fetch(`${MOCK_BASE}/__ag-mode`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ mode: "ready" }),
-  });
-}
-
 // ---------------------------------------------------------------- M2: usage routing graph data
 {
   await Bun.sleep(300);
   const summary = await json("/api/usage/summary?range=24h", { cookie });
   const routes = summary.data?.routes;
-  const codexRoute = (routes?.connections ?? []).find((r: any) => r.provider === "codex");
+  const compatRoute = (routes?.connections ?? []).find((r: any) => r.provider === "openai-compatible");
   check(
     "routing graph lists per-connection traffic",
-    !!codexRoute && codexRoute.requests === codexChats && codexRoute.errors === 0,
-    { expected: codexChats, codexRoute, connections: routes?.connections?.length }
+    !!compatRoute && compatRoute.requests > 0,
+    { compatRoute, connections: routes?.connections?.length }
   );
   check(
     "routing graph total matches totals",
@@ -2043,10 +1221,22 @@ check("node created", node.status === 201, node.data);
 
 // ---------------------------------------------------------------- M3: model overrides
 {
+  const conn = await json("/api/connections", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({
+      provider: "coarena",
+      name: "E2E coarena overrides",
+      baseUrl: `${MOCK_BASE}/v1`,
+      apiKey: "test-key",
+    }),
+  });
+  check("coarena override connection added", conn.status === 201, conn.data);
+
   const save = await json("/api/model-states", {
     method: "PATCH",
     cookie,
-    body: JSON.stringify({ provider: "anthropic", model: "claude-sonnet-5-5", overrides: { temperature: 0.3, top_p: 0.5 } }),
+    body: JSON.stringify({ provider: "coarena", model: "claude-sonnet-5-5", overrides: { temperature: 0.3, top_p: 0.5 } }),
   });
   check(
     "model overrides saved",
@@ -2055,91 +1245,63 @@ check("node created", node.status === 201, node.data);
   );
 
   const catalog = await json("/api/models", { cookie });
-  const anthropicCatalog = (catalog.data?.providers ?? []).find((p: any) => p.provider === "anthropic");
-  const modelEntry = anthropicCatalog?.models?.find((m: any) => m.id === "claude-sonnet-5-5");
+  const coarenaCatalog = (catalog.data?.providers ?? []).find((p: any) => p.provider === "coarena");
+  const modelEntry = coarenaCatalog?.models?.find((m: any) => m.id === "claude-sonnet-5-5");
   check("catalog exposes model overrides", modelEntry?.overrides?.temperature === 0.3, modelEntry);
 
   const routed = await json("/v1/chat/completions", {
     method: "POST",
     headers: { authorization: `Bearer ${plaintextKey}` },
-    body: JSON.stringify({ model: "anthropic/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
+    body: JSON.stringify({ model: "coarena/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
   });
   check(
     "overridden model still routes",
-    routed.status === 200 && routed.data?.choices?.[0]?.message?.content === "pong-claude",
+    routed.status === 200 && routed.data?.choices?.[0]?.message?.content === "pong",
     routed.data
   );
 
   const cleared = await json("/api/model-states", {
     method: "PATCH",
     cookie,
-    body: JSON.stringify({ provider: "anthropic", model: "claude-sonnet-5-5", overrides: {} }),
+    body: JSON.stringify({ provider: "coarena", model: "claude-sonnet-5-5", overrides: {} }),
   });
   check(
     "model overrides clear",
     !!cleared.data?.item?.overrides && Object.keys(cleared.data.item.overrides).length === 0,
     cleared.data
   );
+
+  if (conn.data?.item?.id) await json(`/api/connections/${conn.data.item.id}`, { method: "DELETE", cookie });
 }
 
 // ---------------------------------------------------------------- M4: provider quota
 {
-  const quota = await json("/api/usage/quota", { cookie });
-  const kiroRow = (quota.data?.items ?? []).find((r: any) => r.provider === "kiro");
-  check(
-    "quota rows say which connections support provider usage",
-    !!kiroRow && kiroRow.quotaSupported === true && kiroRow.authType === "oauth",
-    kiroRow
-  );
-
   const freePiQuotaImport = await json("/api/import/free-pi", { method: "POST", cookie });
   const freePiQuotaId = freePiQuotaImport.data?.item?.id ?? "";
-  const [openRouterQuotaCreate, groqQuotaCreate] = await Promise.all(
-    ["openrouter", "groq"].map((provider) =>
-      json("/api/connections", {
-        method: "POST",
-        cookie,
-        body: JSON.stringify({ provider, apiKey: `${provider}-quota-key` }),
-      })
-    )
-  );
-  const quotaAccountIds = [freePiQuotaId, openRouterQuotaCreate.data?.item?.id ?? "", groqQuotaCreate.data?.item?.id ?? ""];
-  check(
-    "Free-Pi/OpenRouter/Groq quota test connections added",
-    freePiQuotaImport.status === 201 && openRouterQuotaCreate.status === 201 && groqQuotaCreate.status === 201,
-    [freePiQuotaImport, openRouterQuotaCreate, groqQuotaCreate]
-  );
+  check("Free-Pi quota test connection added", freePiQuotaImport.status === 201, freePiQuotaImport.data);
 
   const quotaRowsBefore = await json("/api/usage/quota", { cookie });
-  const freePiQuotaBefore = (quotaRowsBefore.data?.items ?? []).find((r: any) => r.id === quotaAccountIds[0]);
-  const openRouterQuotaBefore = (quotaRowsBefore.data?.items ?? []).find((r: any) => r.id === quotaAccountIds[1]);
-  const groqQuotaBefore = (quotaRowsBefore.data?.items ?? []).find((r: any) => r.id === quotaAccountIds[2]);
+  const freePiQuotaBefore = (quotaRowsBefore.data?.items ?? []).find((r: any) => r.id === freePiQuotaId);
   check(
-    "Free-Pi and OpenRouter quota APIs are supported and Groq explains its limitation",
-    freePiQuotaBefore?.quotaSupported === true &&
-      openRouterQuotaBefore?.quotaSupported === true &&
-      groqQuotaBefore?.quotaSupported === true &&
-      String(groqQuotaBefore?.quotaNote).toLowerCase().includes("rate-limit headers"),
-    { freePiQuotaBefore, openRouterQuotaBefore, groqQuotaBefore }
+    "quota rows say which connections support provider usage",
+    freePiQuotaBefore?.quotaSupported === true && freePiQuotaBefore?.authType === "apikey",
+    freePiQuotaBefore
   );
 
-  for (const id of quotaAccountIds.slice(0, 2)) {
-    const res = await json("/api/usage/quota/refresh", { method: "POST", cookie, body: JSON.stringify({ id }) });
-    check(`quota refresh returns account values for ${id}`, res.status === 200 && res.data?.synced === 1, res.data);
-  }
+  const refreshed = await json("/api/usage/quota/refresh", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ id: freePiQuotaId }),
+  });
+  check("quota refresh syncs one connection", refreshed.status === 200 && refreshed.data?.synced === 1, refreshed.data);
+
   const quotaRowsAfter = await json("/api/usage/quota", { cookie });
-  const freePiQuota = (quotaRowsAfter.data?.items ?? []).find((r: any) => r.id === quotaAccountIds[0]);
-  const openRouterQuota = (quotaRowsAfter.data?.items ?? []).find((r: any) => r.id === quotaAccountIds[1]);
+  const freePiQuota = (quotaRowsAfter.data?.items ?? []).find((r: any) => r.id === freePiQuotaId);
   check(
     "Free-Pi quota shows exact remaining daily credits and USD",
     freePiQuota?.providerQuota?.windows?.some((w: any) => w.id === "daily_credits" && w.remaining === 3500 && w.limit === 4000 && w.unit === "credits") &&
       freePiQuota?.providerQuota?.windows?.some((w: any) => w.id === "daily_usd" && w.remaining === 0.21 && w.limit === 0.3 && w.unit === "USD"),
     freePiQuota?.providerQuota
-  );
-  check(
-    "OpenRouter quota shows exact remaining credits",
-    openRouterQuota?.providerQuota?.windows?.some((w: any) => w.id === "credits" && w.remaining === 14.5 && w.limit === 20 && w.unit === "USD"),
-    openRouterQuota?.providerQuota
   );
 
   const freePiInference = await json("/api/connections", {
@@ -2173,51 +1335,7 @@ check("node created", node.status === 201, node.data);
     { refresh: freePiInferenceRefresh.data, before: freePiStatsBefore?.quotaPaths, after: freePiStatsAfter?.quotaPaths }
   );
   await json(`/api/connections/${freePiInferenceId}`, { method: "DELETE", cookie });
-
-  const groqKey = await json("/api/keys", { method: "POST", cookie, body: JSON.stringify({ name: "E2E Groq quota" }) });
-  const groqChat = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${groqKey.data?.key}` },
-    body: JSON.stringify({ model: "groq/mock-groq", messages: [{ role: "user", content: "quota test" }] }),
-  });
-  const groqSynced = await json("/api/usage/quota/refresh", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ id: quotaAccountIds[2] }),
-  });
-  const groqQuotaAfter = await json("/api/usage/quota", { cookie });
-  const groqQuotaRow = (groqQuotaAfter.data?.items ?? []).find((r: any) => r.id === quotaAccountIds[2]);
-  const groqWindow = groqQuotaRow?.providerQuota?.windows?.find((w: any) => w.id === "requests");
-  check(
-    "Groq live model response headers expose exact remaining daily requests and TPM",
-    groqChat.status === 200 && groqSynced.data?.synced === 1 &&
-      groqWindow?.remaining === 14370 && groqWindow?.limit === 14400 && groqWindow?.unit === "requests" &&
-      groqQuotaRow?.providerQuota?.windows?.some((w: any) => w.id === "tokens" && w.remaining === 17997 && w.limit === 18000),
-    { groqChat: groqChat.status, groqSynced, groqQuota: groqQuotaRow?.providerQuota }
-  );
-  await json(`/api/keys/${groqKey.data?.item?.id}`, { method: "DELETE", cookie });
-  for (const id of quotaAccountIds) await json(`/api/connections/${id}`, { method: "DELETE", cookie });
-
-  const refreshed = await json("/api/usage/quota/refresh", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ id: kiroRow?.id }),
-  });
-  check("quota refresh syncs one connection", refreshed.status === 200 && refreshed.data?.synced === 1, refreshed.data);
-
-  const after = await json("/api/usage/quota", { cookie });
-  const kiroAfter = (after.data?.items ?? []).find((r: any) => r.id === kiroRow?.id);
-  const window = kiroAfter?.providerQuota?.windows?.[0];
-  check(
-    "provider usage endpoint read into a window",
-    window?.usedPercent === 42 && window?.label === "Agentic requests" && kiroAfter?.providerQuota?.plan === "Pro",
-    kiroAfter?.providerQuota
-  );
-  check(
-    "quota window carries a future reset time",
-    typeof window?.resetsAt === "number" && window.resetsAt > Date.now(),
-    window
-  );
+  await json(`/api/connections/${freePiQuotaId}`, { method: "DELETE", cookie });
 
   const badRefresh = await json("/api/usage/quota/refresh", {
     method: "POST",
@@ -2227,62 +1345,16 @@ check("node created", node.status === 201, node.data);
   check("quota refresh 404s for an unknown connection", badRefresh.status === 404, badRefresh.status);
 }
 
-// ---------------------------------------------------------------- M4: qoder (PAT) chat + credits
-{
-  const created = await json("/api/connections", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ provider: "qoder", apiKey: "qoder-pat-key" }),
-  });
-  const qoderId = created.data?.item?.id ?? "";
-  check(
-    "qoder connection added with its CLI gateway base",
-    created.status === 201 && String(created.data?.item?.baseUrl).endsWith("/qsvr/v1"),
-    created.data
-  );
-
-  const synced = await json(`/api/connections/${qoderId}/models`, { cookie });
-  check(
-    "qoder model sync reads the gateway model list",
-    synced.status === 200 && (synced.data?.items ?? []).some((m: any) => m.id === "qoder-max"),
-    synced.data
-  );
-
-  const qoderKey = await json("/api/keys", { method: "POST", cookie, body: JSON.stringify({ name: "E2E qoder" }) });
-  const chat = await json("/v1/chat/completions", {
-    method: "POST",
-    headers: { authorization: `Bearer ${qoderKey.data?.key}` },
-    body: JSON.stringify({ model: "qoder/qoder-max", messages: [{ role: "user", content: "ping" }] }),
-  });
-  check(
-    "qoder chat is routed through the qoder gateway",
-    chat.status === 200 && chat.data?.choices?.[0]?.message?.content === "pong-qoder",
-    chat.data
-  );
-
-  const qoderRefresh = await json("/api/usage/quota/refresh", { method: "POST", cookie, body: JSON.stringify({ id: qoderId }) });
-  const qoderRows = await json("/api/usage/quota", { cookie });
-  const row = (qoderRows.data?.items ?? []).find((r: any) => r.id === qoderId);
-  const credits = row?.providerQuota?.windows?.find((w: any) => w.id === "credits");
-  check(
-    "qoder credits quota shows the exact remaining balance",
-    qoderRefresh.data?.synced === 1 &&
-      row?.quotaSupported === true &&
-      credits?.remaining === 1200 &&
-      credits?.limit === 1500 &&
-      credits?.used === 300 &&
-      credits?.unit === "credits",
-    row?.providerQuota
-  );
-  await json(`/api/keys/${qoderKey.data?.item?.id}`, { method: "DELETE", cookie });
-  await json(`/api/connections/${qoderId}`, { method: "DELETE", cookie });
-}
-
 // ---------------------------------------------------------------- M4: provider presets
 {
   const providers = await json("/api/providers", { cookie });
   const byId = new Map<string, any>((providers.data?.items ?? []).map((p: any) => [p.id, p] as [string, any]));
-  const presets = ["coarena", "oneaiapikey", "mistral", "groq", "xai", "together", "fireworks", "cerebras", "perplexity", "moonshot", "qwen"];
+  check(
+    "registry ships only coarena and free-pi",
+    (providers.data?.items ?? []).map((p: any) => p.id).sort().join(",") === "coarena,free-pi",
+    (providers.data?.items ?? []).map((p: any) => p.id)
+  );
+  const presets = ["coarena", "free-pi"];
   check(
     "api-key presets are registered and executable",
     presets.every((id) => byId.get(id)?.executable === true && byId.get(id)?.auth?.includes("apikey")),
@@ -2301,7 +1373,7 @@ check("node created", node.status === 201, node.data);
     method: "POST",
     cookie,
     body: JSON.stringify({
-      provider: "groq",
+      provider: "coarena",
       name: "Bulk test",
       apiKeys: ["bulk-key-1", "bulk-key-2", "bulk-key-1", "  "],
     }),
@@ -2371,43 +1443,6 @@ check("node created", node.status === 201, node.data);
   );
 
   await json(`/api/connections/${coarenaId}`, { method: "DELETE", cookie });
-}
-
-// ---------------------------------------------------------------- M4: oneaiapikey quota
-{
-  const created = await json("/api/connections", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ provider: "oneaiapikey", apiKeys: ["oneai-key"] }),
-  });
-  const oneId = created.data?.item?.id ?? "";
-  check("oneaiapikey connection added", created.status === 201 && !!oneId, created.data);
-
-  const refreshed = await json("/api/usage/quota/refresh", {
-    method: "POST",
-    cookie,
-    body: JSON.stringify({ id: oneId }),
-  });
-  check("oneaiapikey quota refresh syncs", refreshed.status === 200 && refreshed.data?.synced === 1, refreshed.data);
-
-  const after = await json("/api/usage/quota", { cookie });
-  const row = (after.data?.items ?? []).find((r: any) => r.id === oneId);
-  const credit = (row?.providerQuota?.windows ?? []).find((w: any) => w.id === "credit");
-  check(
-    "oneaiapikey credit window is read from the billing API",
-    row?.quotaSupported === true &&
-      row?.providerQuota?.error === null &&
-      credit?.usedPercent === 25 &&
-      credit?.label === "Credit used",
-    row?.providerQuota
-  );
-  check(
-    "oneaiapikey balance is shown as the plan line",
-    row?.providerQuota?.plan === "$15.00 left of $20.00",
-    row?.providerQuota
-  );
-
-  await json(`/api/connections/${oneId}`, { method: "DELETE", cookie });
 }
 
 // ---------------------------------------------------------------- M4: model sync
@@ -2684,58 +1719,6 @@ check("node created", node.status === 201, node.data);
     }),
   });
   rw.close();
-}
-
-// ---------------------------------------------------------------- M4: CLI token import
-{
-  const scan = await json("/api/import/scan", { cookie });
-  const item = (scan.data?.items ?? []).find((i: any) => i.id === "claude-code");
-  check(
-    "scan finds a Claude Code login on disk",
-    scan.status === 200 && item?.status === "available" && String(item?.path).includes(".claude"),
-    item
-  );
-  const scanRaw = JSON.stringify(scan.data);
-  check(
-    "scan never returns token values",
-    !scanRaw.includes("fixture-claude-access") && !scanRaw.includes("fixture-claude-refresh"),
-    "token text leaked into /api/import/scan"
-  );
-
-  const imported = await json("/api/import/claude-code", { method: "POST", cookie });
-  const importedId = imported.data?.item?.id ?? "";
-  check(
-    "import stores an oauth claude connection",
-    imported.status === 201 &&
-      imported.data?.item?.provider === "claude" &&
-      imported.data?.item?.authType === "oauth" &&
-      imported.data?.alreadyImported === false,
-    imported.data
-  );
-
-  const again = await json("/api/import/claude-code", { method: "POST", cookie });
-  check(
-    "second import is a no-op",
-    again.status === 200 && again.data?.alreadyImported === true && again.data?.item?.id === importedId,
-    again.data
-  );
-
-  const rescan = await json("/api/import/scan", { cookie });
-  const rescanItem = (rescan.data?.items ?? []).find((i: any) => i.id === "claude-code");
-  check("scan reports the login as imported", rescanItem?.status === "imported", rescanItem);
-
-  const raw = db.query("SELECT data FROM provider_connections WHERE id = ?").get(importedId) as any;
-  check(
-    "imported tokens are encrypted at rest",
-    !!raw && !raw.data.includes("fixture-claude-access") && !!JSON.parse(raw.data).accessEnc,
-    raw?.data?.slice(0, 120)
-  );
-
-  const unknown = await json("/api/import/not-a-cli", { method: "POST", cookie });
-  check("unknown CLI answers 404", unknown.status === 404, unknown.status);
-
-  const removed = await json(`/api/connections/${importedId}`, { method: "DELETE", cookie });
-  check("imported connection can be removed", removed.status === 200, removed.status);
 }
 
 // ---------------------------------------------------------------- M4: Free-Pi import
@@ -3053,13 +2036,12 @@ if (offComboId) await json(`/api/combos/${offComboId}`, { method: "DELETE", cook
 await json(`/api/connections/${conn.data.item.id}`, { method: "DELETE", cookie });
 const leftoverConns = await json("/api/connections", { cookie });
 for (const leftover of leftoverConns.data?.items ?? []) {
-  if (["claude", "codex", "kiro", "antigravity", "free-pi"].includes(leftover.provider)) {
+  if (leftover.provider === "free-pi") {
     await json(`/api/connections/${leftover.id}`, { method: "DELETE", cookie });
   }
 }
 await json(`/api/keys/${key.data.item.id}`, { method: "DELETE", cookie });
 if (restrictedKeyId) await json(`/api/keys/${restrictedKeyId}`, { method: "DELETE", cookie });
-if (anth.data?.item?.id) await json(`/api/connections/${anth.data.item.id}`, { method: "DELETE", cookie });
 if (node.data?.item?.id) await json(`/api/nodes/${node.data.item.id}`, { method: "DELETE", cookie });
 if (failNodeId) await json(`/api/nodes/${failNodeId}`, { method: "DELETE", cookie });
 await json("/api/aliases/e2e-alias", { method: "DELETE", cookie });

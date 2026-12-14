@@ -50,10 +50,10 @@ function Brand() {
   return (
     <div className="flex items-center gap-3 px-2 py-1">
       <span className="grid size-9 place-items-center rounded-lg bg-accent text-md font-bold text-on-accent">
-        9r
+        9d
       </span>
       <div>
-        <p className="text-sm font-semibold leading-tight text-text">9r-lite</p>
+        <p className="text-sm font-semibold leading-tight text-text">9deep-seek</p>
         <p className="text-xs text-text-muted">v{VERSION} · local</p>
       </div>
     </div>
@@ -165,7 +165,7 @@ export default function Layout({ onLoggedOut }: { onLoggedOut: () => void }) {
               <Menu className="size-5" />
             </IconButton>
             <p className="text-sm text-text-muted">
-              9r-lite <span className="mx-1 text-text-faint">/</span>
+              9deep-seek <span className="mx-1 text-text-faint">/</span>
               <span className="font-semibold text-text">{title}</span>
             </p>
           </div>

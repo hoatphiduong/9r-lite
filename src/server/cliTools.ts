@@ -106,7 +106,7 @@ const TOOLS: CliTool[] = [
 model_provider = "9r"
 
 [model_providers.9r]
-name = "9r-lite"
+name = "9deep-seek"
 base_url = "${origin}/v1"
 env_key = "NINE_R_API_KEY"
 
@@ -131,7 +131,7 @@ env_key = "NINE_R_API_KEY"
   "provider": {
     "9r": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "9r-lite",
+      "name": "9deep-seek",
       "options": { "baseURL": "${origin}/v1", "apiKey": "${key}" },
       "models": { "gpt-5.5": {}, "claude-sonnet-5-5": {} }
     }
@@ -142,7 +142,7 @@ env_key = "NINE_R_API_KEY"
         json.provider = json.provider ?? {};
         json.provider["9r"] = {
           npm: "@ai-sdk/openai-compatible",
-          name: "9r-lite",
+          name: "9deep-seek",
           options: { baseURL: `${origin}/v1`, apiKey: key },
           models: { "gpt-5.5": {}, "claude-sonnet-5-5": {} },
         };
@@ -166,7 +166,7 @@ env_key = "NINE_R_API_KEY"
       `{
   "models": [
     {
-      "title": "9r-lite",
+      "title": "9deep-seek",
       "provider": "openai",
       "model": "gpt-5.5",
       "apiBase": "${origin}/v1",
@@ -177,9 +177,9 @@ env_key = "NINE_R_API_KEY"
     apply: (file, origin, key) => {
       mergeJson(file, (json) => {
         const models: any[] = Array.isArray(json.models) ? json.models : [];
-        json.models = models.filter((m) => m?.title !== "9r-lite");
+        json.models = models.filter((m) => m?.title !== "9deep-seek" && m?.title !== "9r-lite");
         json.models.unshift({
-          title: "9r-lite",
+          title: "9deep-seek",
           provider: "openai",
           model: "gpt-5.5",
           apiBase: `${origin}/v1`,

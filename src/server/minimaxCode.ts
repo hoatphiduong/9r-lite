@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { db } from "./db";
 import { ensureFreshToken, forceRefreshToken } from "./oauth";
+import { getProvider } from "./providers/registry";
 import type { ConnRow } from "./router";
 
 const SIGN_SECRET = "I*7Cf%WZ#S&%1RlZJ&C2";
@@ -665,11 +666,12 @@ export async function checkinSweep(): Promise<{ checked: number; claimed: number
     .all(Date.now()) as ConnRow[];
   let claimed = 0;
   for (const conn of rows) {
+    if (!getProvider(conn.provider)) continue;
     try {
       const state = await checkinConnection(conn);
       if (state.outcome === "claimed") claimed++;
     } catch (e) {
-      console.error(`[9r-lite] check-in failed for ${conn.id}:`, e);
+      console.error(`[9deep-seek] check-in failed for ${conn.id}:`, e);
     }
   }
   return { checked: rows.length, claimed };

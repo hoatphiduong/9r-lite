@@ -725,6 +725,8 @@ export async function refreshSweep(): Promise<void> {
     .query("SELECT * FROM provider_connections WHERE auth_type = 'oauth' AND is_active = 1")
     .all() as ConnRow[];
   for (const conn of rows) {
+    // Tokens of providers this build no longer ships cannot be refreshed.
+    if (!getProvider(conn.provider)?.oauth) continue;
     try {
       const data = readData(conn) as Partial<OAuthData>;
       if (!data.expiresAt || data.expiresAt - Date.now() < 10 * 60_000) {
@@ -766,7 +768,7 @@ export function restoreLoopbackListeners() {
       if (url.hostname !== "localhost" || !port || url.pathname !== loopback.path) continue;
       startLoopbackListener(def, port, loopback.path);
     } catch (e) {
-      console.warn(`[9r-lite] could not reopen the ${def.id} OAuth callback port: ${e instanceof Error ? e.message : e}`);
+      console.warn(`[9deep-seek] could not reopen the ${def.id} OAuth callback port: ${e instanceof Error ? e.message : e}`);
     }
   }
 }

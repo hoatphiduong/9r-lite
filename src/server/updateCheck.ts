@@ -19,7 +19,7 @@ const BRANCH = "master";
 const API = "https://api.github.com";
 const headers = {
   accept: "application/vnd.github+json",
-  "user-agent": "9r-lite-update-checker",
+  "user-agent": "9deep-seek-update-checker",
   "x-github-api-version": "2022-11-28",
 };
 

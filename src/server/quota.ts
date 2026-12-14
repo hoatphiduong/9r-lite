@@ -836,6 +836,12 @@ export async function syncQuotas(ids?: string[]): Promise<{ synced: number; fail
       skipped++;
       continue;
     }
+    // Rows left over from providers this build no longer ships would keep
+    // polling their upstreams with stale tokens; treat them as unsupported.
+    if (conn.provider !== "openai-compatible" && !conn.provider.startsWith("node:") && !getProvider(conn.provider)) {
+      skipped++;
+      continue;
+    }
     const fetcher = QUOTA_FETCHERS[conn.provider];
     if (!fetcher || !fetcher.authTypes.includes(conn.auth_type as "oauth" | "apikey")) {
       skipped++;

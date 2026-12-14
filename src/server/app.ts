@@ -19,7 +19,7 @@ import { VERSION } from "../version";
 export const app = new Hono();
 
 app.get("/api/health", (c) =>
-  c.json({ ok: true, name: "9r-lite", version: VERSION, commit: process.env.GIT_COMMIT || null, ts: Date.now() })
+  c.json({ ok: true, name: "9deep-seek", version: VERSION, commit: process.env.GIT_COMMIT || null, ts: Date.now() })
 );
 
 app.route("/api/auth", authRoutes);
@@ -50,6 +50,6 @@ if (existsSync(join(dist, "index.html"))) {
 }
 
 app.onError((err, c) => {
-  console.error("[9r-lite] unhandled error:", err);
+  console.error("[9deep-seek] unhandled error:", err);
   return c.json({ error: "internal_error" }, 500);
 });

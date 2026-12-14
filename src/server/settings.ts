@@ -210,7 +210,7 @@ settingsRoutes.post("/db/backup", async (c) => {
     return new Response(buf, {
       headers: {
         "content-type": "application/vnd.sqlite3",
-        "content-disposition": `attachment; filename="9r-lite-${stamp}.sqlite"`,
+        "content-disposition": `attachment; filename="9deep-seek-${stamp}.sqlite"`,
       },
     });
   } catch (e) {
@@ -265,7 +265,7 @@ settingsRoutes.post("/db/import", async (c) => {
         .query("SELECT 1 FROM imp.sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")
         .get();
       if (!hasMigrations) {
-        return c.json({ error: "not_a_backup", message: "The file has no 9r-lite schema." }, 400);
+        return c.json({ error: "not_a_backup", message: "The file has no 9deep-seek schema." }, 400);
       }
       const impTables = new Set(
         (db.query("SELECT name FROM imp.sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name)

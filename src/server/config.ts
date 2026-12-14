@@ -21,7 +21,7 @@ mkdirSync(DATA_DIR, { recursive: true });
 // dev default must never reach a running server.
 if (JWT_SECRET === DEV_JWT_SECRET && !ALLOW_INSECURE_DEFAULTS) {
   console.error(
-    "[9r-lite] refusing to start: JWT_SECRET is the built-in dev default. " +
+    "[9deep-seek] refusing to start: JWT_SECRET is the built-in dev default. " +
       "Set JWT_SECRET in .env, or ALLOW_INSECURE_DEFAULTS=1 for throwaway local runs."
   );
   process.exit(1);

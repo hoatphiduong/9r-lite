@@ -55,62 +55,6 @@ const jwtExp = (token?: string): number | null => {
 
 const CLI_DEFS: CliDef[] = [
   {
-    id: "claude-code",
-    label: "Claude Code",
-    provider: "claude",
-    file: (root) => join(root, ".claude", ".credentials.json"),
-    parse: (json) => {
-      const oauth = json?.claudeAiOauth;
-      if (typeof oauth?.accessToken !== "string" || !oauth.accessToken) return null;
-      return {
-        accessToken: oauth.accessToken,
-        refreshToken: typeof oauth.refreshToken === "string" ? oauth.refreshToken : undefined,
-        expiresAt: Number(oauth.expiresAt) || Date.now() + 3600_000,
-      };
-    },
-  },
-  {
-    id: "codex-cli",
-    label: "OpenAI Codex CLI",
-    provider: "codex",
-    file: (root) => join(root, ".codex", "auth.json"),
-    parse: (json) => {
-      const tokens = json?.tokens ?? json;
-      const accessToken = tokens?.access_token ?? tokens?.accessToken;
-      if (typeof accessToken !== "string" || !accessToken) return null;
-      const idToken = typeof tokens?.id_token === "string" ? tokens.id_token : undefined;
-      const accountId =
-        typeof tokens?.account_id === "string"
-          ? tokens.account_id
-          : jwtClaims(idToken ?? "")["https://api.openai.com/auth"]?.chatgpt_account_id;
-      return {
-        accessToken,
-        refreshToken:
-          typeof tokens?.refresh_token === "string"
-            ? tokens.refresh_token
-            : typeof tokens?.refreshToken === "string"
-              ? tokens.refreshToken
-              : undefined,
-        expiresAt: jwtExp(accessToken) ?? jwtExp(idToken) ?? Date.now() + 30 * 60_000,
-        account: typeof accountId === "string" ? accountId : undefined,
-      };
-    },
-  },
-  {
-    id: "gemini-cli",
-    label: "Gemini CLI",
-    provider: "gemini",
-    file: (root) => join(root, ".gemini", "oauth_creds.json"),
-    parse: (json) => {
-      if (typeof json?.access_token !== "string" || !json.access_token) return null;
-      return {
-        accessToken: json.access_token,
-        refreshToken: typeof json.refresh_token === "string" ? json.refresh_token : undefined,
-        expiresAt: Number(json.expiry_date) || Date.now() + 3600_000,
-      };
-    },
-  },
-  {
     // The Free-Pi CLI stores a single shared bearer token (not OAuth); it stays
     // a bearer credential end to end and is only ever sent back to Free-Pi.
     id: "free-pi",

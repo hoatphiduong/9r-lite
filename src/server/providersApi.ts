@@ -105,7 +105,7 @@ oauthRoutes.get("/:provider/status", (c) => {
 });
 
 // Loopback providers (Google only accepts a localhost redirect for the
-// Antigravity client) send the browser to the machine running 9r-lite. When
+// Antigravity client) send the browser to the machine running 9deep-seek. When
 // the sign-in browser runs on another machine, the address-bar URL is pasted
 // here instead: the server swaps the code for tokens itself.
 oauthRoutes.post("/:provider/complete", async (c) => {

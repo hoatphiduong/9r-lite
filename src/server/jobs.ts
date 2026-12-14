@@ -24,14 +24,14 @@ async function sweep() {
     lastSweep = Date.now();
     await refreshSweep();
   } catch (e) {
-    console.error("[9r-lite] refresh sweep failed:", e);
+    console.error("[9deep-seek] refresh sweep failed:", e);
   }
   try {
     cleanupOAuthStates();
     db.run("DELETE FROM request_details WHERE ts < ?", [Date.now() - 7 * 86_400_000]);
     db.run("DELETE FROM usage_history WHERE ts < ?", [Date.now() - 365 * 86_400_000]);
   } catch (e) {
-    console.error("[9r-lite] cleanup failed:", e);
+    console.error("[9deep-seek] cleanup failed:", e);
   }
 }
 
@@ -42,10 +42,10 @@ async function quotaSweep() {
   try {
     const result = await syncQuotas();
     if (result.synced || result.failed) {
-      console.log(`[9r] quota sweep: ${result.synced} synced, ${result.failed} failed, ${result.skipped} skipped`);
+      console.log(`[9deep-seek] quota sweep: ${result.synced} synced, ${result.failed} failed, ${result.skipped} skipped`);
     }
   } catch (e) {
-    console.error("[9r-lite] quota sweep failed:", e);
+    console.error("[9deep-seek] quota sweep failed:", e);
   } finally {
     quotaRunning = false;
   }
@@ -60,10 +60,10 @@ async function checkinTick() {
   try {
     const result = await checkinSweep();
     if (result.checked) {
-      console.log(`[9r] check-in sweep: ${result.checked} checked, ${result.claimed} claimed`);
+      console.log(`[9deep-seek] check-in sweep: ${result.checked} checked, ${result.claimed} claimed`);
     }
   } catch (e) {
-    console.error("[9r-lite] check-in sweep failed:", e);
+    console.error("[9deep-seek] check-in sweep failed:", e);
   } finally {
     checkinRunning = false;
   }
@@ -82,7 +82,7 @@ function tick() {
       const yesterday = new Date(now.getTime() - 86_400_000).toISOString().slice(0, 10);
       rollupDay(yesterday);
     } catch (e) {
-      console.error("[9r-lite] rollup failed:", e);
+      console.error("[9deep-seek] rollup failed:", e);
     }
   }
 
@@ -92,7 +92,7 @@ function tick() {
     try {
       db.run("VACUUM");
     } catch (e) {
-      console.error("[9r-lite] vacuum failed:", e);
+      console.error("[9deep-seek] vacuum failed:", e);
     }
   }
 }

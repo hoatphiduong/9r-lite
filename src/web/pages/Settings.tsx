@@ -226,7 +226,7 @@ export default function Settings() {
       const url = URL.createObjectURL(await res.blob());
       const a = document.createElement("a");
       a.href = url;
-      a.download = `9r-lite-${stamp}.sqlite`;
+      a.download = `9deep-seek-${stamp}.sqlite`;
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {
@@ -347,7 +347,7 @@ export default function Settings() {
         <Section
           icon={<ShieldCheck className="size-4" />}
           title="Gateway access"
-          description="When on, /v1 needs a 9r API key and this dashboard needs the password."
+          description="When on, /v1 needs a 9deep-seek API key and this dashboard needs the password."
         >
           <div className="flex items-center justify-between gap-4 rounded-lg border border-border bg-surface-2 px-3 py-2.5">
             <div>
@@ -594,7 +594,7 @@ export default function Settings() {
         </Card>
       </div>
 
-      <p className="mt-6 text-center text-xs text-text-faint">9r-lite v{data.version}</p>
+      <p className="mt-6 text-center text-xs text-text-faint">9deep-seek v{data.version}</p>
 
       <ConfirmModal
         open={confirmAuthOff}

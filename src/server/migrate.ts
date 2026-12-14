@@ -540,6 +540,6 @@ export function runMigrations(db: Database) {
       if (m.run) m.run(db);
       db.run("INSERT INTO schema_migrations (key, value) VALUES (?, ?)", [m.key, String(Date.now())]);
     })();
-    console.log(`[9r-lite] migration applied: ${m.key}`);
+    console.log(`[9deep-seek] migration applied: ${m.key}`);
   }
 }

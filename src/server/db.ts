@@ -23,7 +23,7 @@ runMigrations(db);
     | null;
   if (row && !row.password_hash && INITIAL_PASSWORD === DEV_INITIAL_PASSWORD && !ALLOW_INSECURE_DEFAULTS) {
     console.error(
-      "[9r-lite] refusing to start: INITIAL_PASSWORD is the built-in default and no owner password is set yet. " +
+      "[9deep-seek] refusing to start: INITIAL_PASSWORD is the built-in default and no owner password is set yet. " +
         "Set INITIAL_PASSWORD in .env, or ALLOW_INSECURE_DEFAULTS=1 for throwaway local runs."
     );
     process.exit(1);
@@ -43,6 +43,6 @@ runMigrations(db);
       [crypto.randomUUID(), "Default", hmacHex(plaintext), encryptSecret(plaintext), plaintext.slice(-4), Date.now()]
     );
     db.run("UPDATE settings SET default_keys_seeded = 1, updated_at = ? WHERE id = 1", [Date.now()]);
-    console.log("[9r-lite] seeded the default API key");
+    console.log("[9deep-seek] seeded the default API key");
   }
 }

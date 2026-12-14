@@ -53,7 +53,7 @@ if [ -z "$JWT_SECRET" ] || [ -z "$APP_SECRET" ] || [ -z "$INITIAL_PASSWORD" ]; t
       if [ -n "$APP_SECRET" ]; then printf 'APP_SECRET=%s\n' "$APP_SECRET"; fi
       if [ -n "$INITIAL_PASSWORD" ]; then printf 'INITIAL_PASSWORD=%s\n' "$INITIAL_PASSWORD"; fi
     } > "$SECRETS_FILE"
-    echo "[9r-lite] generated secrets in $SECRETS_FILE"
+    echo "[9deep-seek] generated secrets in $SECRETS_FILE"
   fi
 
   export JWT_SECRET APP_SECRET INITIAL_PASSWORD

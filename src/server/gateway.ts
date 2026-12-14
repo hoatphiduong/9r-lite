@@ -470,7 +470,7 @@ async function attemptOnce(
         ...extra,
       },
     });
-    console.log(`[9r] ${target.provider}/${target.model} ${status} ${Date.now() - started}ms`);
+    console.log(`[9deep-seek] ${target.provider}/${target.model} ${status} ${Date.now() - started}ms`);
   };
 
   try {
@@ -501,7 +501,7 @@ async function attemptOnce(
     }
   } catch (err) {
     const aborted = c.req.raw.signal.aborted;
-    console.error(`[9r] upstream fetch failed for ${redactUrl(exec.url)}:`, err);
+    console.error(`[9deep-seek] upstream fetch failed for ${redactUrl(exec.url)}:`, err);
     attemptLog(aborted ? "aborted" : "error", null, { error: String(err), ms: Date.now() - started });
     if (aborted) return { done: true, response: new Response(null, { status: 499 }) };
     if (conn) {
@@ -822,6 +822,6 @@ gatewayRoutes.get("/models", (c) => {
   const created = Math.floor(Date.now() / 1000);
   return Response.json({
     object: "list",
-    data: [...list].sort().map((id) => ({ id, object: "model", created, owned_by: "9r-lite" })),
+    data: [...list].sort().map((id) => ({ id, object: "model", created, owned_by: "9deep-seek" })),
   });
 });

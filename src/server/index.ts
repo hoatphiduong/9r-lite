@@ -5,8 +5,8 @@ import { startJobs } from "./jobs";
 import { restoreLoopbackListeners } from "./oauth";
 
 const displayHost = HOST === "0.0.0.0" || HOST === "::" ? "localhost" : HOST;
-console.log(`[9r-lite] gateway listening on http://${displayHost}:${PORT}`);
-console.log(`[9r-lite] data dir: ${DATA_DIR}`);
+console.log(`[9deep-seek] gateway listening on http://${displayHost}:${PORT}`);
+console.log(`[9deep-seek] data dir: ${DATA_DIR}`);
 
 startJobs();
 restoreLoopbackListeners();

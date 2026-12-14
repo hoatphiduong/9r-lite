@@ -40,7 +40,7 @@ export default function Login({
       <div className="w-full max-w-sm">
         <div className="mb-6 text-center">
           <span className="mx-auto grid size-11 place-items-center rounded-xl bg-accent text-md font-bold text-on-accent">
-            9r
+            9d
           </span>
           <h1 className="mt-4 text-xl font-semibold tracking-tight">Welcome back</h1>
           <p className="mt-1 text-sm text-text-muted">
@@ -75,7 +75,7 @@ export default function Login({
         </Card>
 
         <p className="mt-6 text-center text-xs text-text-faint">
-          9r-lite · self-hosted, single user, stays on your network.
+          9deep-seek · self-hosted, single user, stays on your network.
         </p>
       </div>
     </div>

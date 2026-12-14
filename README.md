@@ -1,6 +1,6 @@
-# 9r-lite on a PC with Tailscale
+# 9deep-seek on a PC with Tailscale
 
-Run 9r-lite on an always-on PC and access its dashboard and API from devices in the same Tailscale tailnet. This setup is private to the tailnet; do not enable Tailscale Funnel or forward the gateway port from your router.
+Run 9deep-seek on an always-on PC and access its dashboard and API from devices in the same Tailscale tailnet. This setup is private to the tailnet; do not enable Tailscale Funnel or forward the gateway port from your router.
 
 ## Host PC
 
@@ -20,7 +20,7 @@ Run 9r-lite on an always-on PC and access its dashboard and API from devices in 
    tailscale serve status
    ```
 
-   Copy the HTTPS origin from `tailscale serve status` into `TAILSCALE_URL` in `.env`, then restart the gateway. It will appear as the Tailscale base URL on the Endpoint page for devices in the tailnet. Keep both 9r-lite and Tailscale running while remote access is needed.
+   Copy the HTTPS origin from `tailscale serve status` into `TAILSCALE_URL` in `.env`, then restart the gateway. It will appear as the Tailscale base URL on the Endpoint page for devices in the tailnet. Keep both 9deep-seek and Tailscale running while remote access is needed.
 
 ## Docker (alternative to steps 2-3)
 
@@ -54,11 +54,11 @@ docker compose cp app:/app/data/backup.sqlite ./9r-lite-backup.sqlite
 
 ## Client devices
 
-- Open the HTTPS URL reported by `tailscale serve status` to use the dashboard and sign in with the 9r-lite password.
-- For an OpenAI-compatible client, use that same origin with `/v1` as the base URL and an active 9r-lite API key as the bearer token. Apply a restricted key and allowlist where appropriate.
+- Open the HTTPS URL reported by `tailscale serve status` to use the dashboard and sign in with the 9deep-seek password.
+- For an OpenAI-compatible client, use that same origin with `/v1` as the base URL and an active 9deep-seek API key as the bearer token. Apply a restricted key and allowlist where appropriate.
 
 ## Security and shutdown
 
 - Change the initial password and both built-in secrets before remote use. Do not share the dashboard password or API key.
 - Keep `HOST=127.0.0.1`. Tailscale Serve should proxy the local service; do not bind to `0.0.0.0`, open the port in Windows Firewall, use Funnel, or add router port forwarding for this setup.
-- To stop exposing the service through Tailscale, run `tailscale serve reset`. Stop the 9r-lite process separately when it is no longer needed.
+- To stop exposing the service through Tailscale, run `tailscale serve reset`. Stop the 9deep-seek process separately when it is no longer needed.
