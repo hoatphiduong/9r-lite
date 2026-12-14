@@ -278,10 +278,52 @@ async function provisionAntigravity(def: ProviderDef, accessToken: string): Prom
       account,
       error:
         (lastError ? `${lastError} ` : "") +
-        "Sign in to the Antigravity IDE once with this Google account, then reconnect it here.",
+        "Sign in to the Antigravity IDE once with this Google account, then try again here.",
     };
   }
   return { account, project };
+}
+
+// Chat-time healing for connections stored without a Cloud Code project (the
+// sign-in could not provision one, or the account had never run the IDE). The
+// project is resolved on first use and persisted, so the account starts
+// serving without a reconnect; failures are remembered for a while so one
+// broken account does not pay the onboarding round-trips on every request.
+const AG_PROVISION_RETRY_MS = 10 * 60_000;
+const agProvisioning = new Map<string, Promise<string>>();
+const agProvisionFailures = new Map<string, { at: number; message: string }>();
+
+export async function ensureAntigravityProject(conn: ConnRow, def: ProviderDef, token: string): Promise<string> {
+  const failure = agProvisionFailures.get(conn.id);
+  if (failure && Date.now() - failure.at < AG_PROVISION_RETRY_MS) throw new Error(failure.message);
+  const inFlight = agProvisioning.get(conn.id);
+  if (inFlight) return inFlight;
+  const task = (async () => {
+    const provisioned = await provisionAntigravity(def, token);
+    if (!provisioned.project) {
+      const message = `This Antigravity account has no Cloud Code project yet. ${provisioned.error ?? ""}`.trim();
+      agProvisionFailures.set(conn.id, { at: Date.now(), message });
+      throw new Error(message);
+    }
+    agProvisionFailures.delete(conn.id);
+    const current = db.query("SELECT data FROM provider_connections WHERE id = ?").get(conn.id) as { data: string } | null;
+    let data: Record<string, any> = {};
+    try {
+      data = JSON.parse(current?.data ?? conn.data);
+    } catch {
+      data = {};
+    }
+    data.project = provisioned.project;
+    if (provisioned.account && !data.account) data.account = provisioned.account;
+    db.run("UPDATE provider_connections SET data = ?, last_error = NULL, test_status = 'ok', updated_at = ? WHERE id = ?", [
+      JSON.stringify(data),
+      Date.now(),
+      conn.id,
+    ]);
+    return provisioned.project;
+  })().finally(() => agProvisioning.delete(conn.id));
+  agProvisioning.set(conn.id, task);
+  return task;
 }
 
 export function oauthCapability(providerId: string): { ok: boolean; reason?: string } {

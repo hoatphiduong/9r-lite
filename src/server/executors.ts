@@ -2,7 +2,7 @@
 
 import { FREEPI_ORIGIN, getProvider, type WireFormat } from "./providers/registry";
 import { decryptSecret } from "./crypto";
-import { ensureFreshToken } from "./oauth";
+import { ensureFreshToken, ensureAntigravityProject } from "./oauth";
 import { nodeFor, type ConnRow } from "./router";
 import { geminiUrl } from "./translate/openai-gemini";
 import { fetchAntigravityGrants, grantAdjustedUpstream } from "./antigravity";
@@ -130,18 +130,14 @@ export async function buildExec(
   }
   if (def.format === "antigravity") {
     const data = dataOf(conn);
-    // An empty project id would leave Google answering a delayed, detail-free
-    // 429; fail fast with the reason instead.
-    const project = typeof data.project === "string" ? data.project.trim() : "";
-    if (!project) {
-      throw new Error(
-        "This Antigravity account has no Cloud Code project yet. Sign in to the Antigravity IDE once with it, then reconnect the account."
-      );
-    }
     headers.authorization = `Bearer ${token}`;
     // Cloud Code buckets requests by client; without the IDE UA even valid
     // entity ids answer "Requested entity was not found."
     headers["user-agent"] = def.headers?.["user-agent"] ?? "antigravity/hub/2.33.0 darwin/arm64";
+    // The sign-in keeps accounts Google would not grant a project yet; resolve
+    // (and persist) one on first use instead of failing until a reconnect.
+    let project = typeof data.project === "string" ? data.project.trim() : "";
+    if (!project) project = await ensureAntigravityProject(conn, def, token);
     // Plans differ in which effort tier of an entity they grant (…-high but
     // not …-medium), so resolve the catalog id against the account's real list.
     const configured = def.models.find((m) => m.id === target.model)?.upstreamModelId ?? target.model;

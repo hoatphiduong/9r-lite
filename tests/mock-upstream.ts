@@ -14,6 +14,7 @@ const mockStats: {
   quotaPaths: string[];
   flakyCalls: Map<string, number>;
   antigravityOnboardCalls: number;
+  antigravityLoadCalls: number;
 } = {
   chatRequests: 0,
   lastChatBody: null,
@@ -25,13 +26,16 @@ const mockStats: {
   quotaPaths: [],
   flakyCalls: new Map(),
   antigravityOnboardCalls: 0,
+  antigravityLoadCalls: 0,
 };
 
 // "ready" answers loadCodeAssist with a project; "onboard" pretends the account
 // never ran the Antigravity IDE, so the sign-in has to provision one via
-// onboardUser like the desktop client does on first launch. claudeModels off
-// simulates a Pro account the Claude family has not been granted to yet.
-const antigravityFlow = { mode: "ready" as "ready" | "onboard", claudeModels: true };
+// onboardUser like the desktop client does on first launch; "refuse" treats
+// Google as unwilling to provision (the account stays project-less). The
+// claudeModels flag simulates a Pro account the Claude family has not been
+// granted to yet.
+const antigravityFlow = { mode: "ready" as "ready" | "onboard" | "refuse", claudeModels: true };
 
 const enc = new TextEncoder();
 
@@ -140,7 +144,7 @@ Bun.serve({
     if (req.method === "GET" && url.pathname === "/__stats") return Response.json(mockStats);
     if (req.method === "POST" && url.pathname === "/__ag-mode") {
       const body = (await req.json().catch(() => ({}))) as Record<string, any>;
-      antigravityFlow.mode = body.mode === "onboard" ? "onboard" : "ready";
+      antigravityFlow.mode = body.mode === "onboard" ? "onboard" : body.mode === "refuse" ? "refuse" : "ready";
       return Response.json({ ok: true, mode: antigravityFlow.mode });
     }
     if (req.method === "POST" && url.pathname === "/__ag-claude") {
@@ -558,7 +562,8 @@ Bun.serve({
       if (metadata.ideType !== 9 || typeof metadata.platform !== "number" || metadata.pluginType !== 2) {
         return Response.json({ error: { message: "bad client metadata" } }, { status: 400 });
       }
-      if (antigravityFlow.mode === "onboard") {
+      mockStats.antigravityLoadCalls += 1;
+      if (antigravityFlow.mode === "onboard" || antigravityFlow.mode === "refuse") {
         return Response.json({ allowedTiers: [{ id: "free-tier", isDefault: true }] });
       }
       return Response.json({
@@ -625,6 +630,9 @@ Bun.serve({
         return Response.json({ error: { message: "not the IDE client" } }, { status: 403 });
       }
       const body = (await req.json().catch(() => ({}))) as Record<string, any>;
+      if (antigravityFlow.mode === "refuse") {
+        return Response.json({ error: { message: "a GCP project must be chosen" } }, { status: 403 });
+      }
       if (antigravityFlow.mode !== "onboard" || body.tier_id !== "free-tier") {
         return Response.json({ error: { message: "unexpected onboarding" } }, { status: 400 });
       }

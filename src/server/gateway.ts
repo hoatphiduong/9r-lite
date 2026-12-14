@@ -315,7 +315,7 @@ async function handleChatInner(c: any, format: ClientFormat, auth: { keyId: stri
   const promptChars = JSON.stringify(hubBase.messages ?? []).length;
   const estimatedPrompt = estimateMessagesTokens(hubBase.messages);
   const tried = new Set<string>();
-  let lastFailure: { status: number; message: string } | null = null;
+  let lastFailure: AttemptFailure | null = null;
   let quotaBlocked = false;
   let cooldownBlocked = false;
 
@@ -369,7 +369,12 @@ async function handleChatInner(c: any, format: ClientFormat, auth: { keyId: stri
         if (attempt.ok) noteSticky(target.provider, routeKey, conns, conn.id);
         return attempt.response;
       }
-      lastFailure = attempt.failure ?? lastFailure;
+      if (attempt.failure) {
+        // One account failing local preparation must not mask another
+        // account's real answer about the model (its grant list).
+        const keepEntityMessage = attempt.failure.prepFailed && lastFailure?.entityMissing;
+        if (!keepEntityMessage) lastFailure = attempt.failure;
+      }
       if (attempt.failure?.requestScoped) break;
     }
   }
@@ -399,9 +404,10 @@ async function handleChatInner(c: any, format: ClientFormat, auth: { keyId: stri
   );
 }
 
+type AttemptFailure = { status: number; message: string; requestScoped?: boolean; entityMissing?: boolean; prepFailed?: boolean };
 type Attempt =
   | { done: true; response: Response; ok?: boolean }
-  | { done: false; failure?: { status: number; message: string; requestScoped?: boolean } };
+  | { done: false; failure?: AttemptFailure };
 
 async function attemptOnce(
   c: any,
@@ -472,7 +478,7 @@ async function attemptOnce(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     attemptLog("error", null, { error: message, ms: Date.now() - started });
-    return { done: false, failure: { status: 502, message: `Could not prepare provider “${target.provider}”: ${message}` } };
+    return { done: false, failure: { status: 502, message: `Could not prepare provider “${target.provider}”: ${message}`, prepFailed: true } };
   }
 
   const hub = { ...hubBase, ...modelOverrides(target.provider, target.model) };
@@ -540,7 +546,7 @@ async function attemptOnce(
     }
     // Antigravity grants are per account, so another connected account may
     // still serve this model; only the last account's message is reported.
-    if (entityMissing) return { done: false, failure: { status: upstream.status, message } };
+    if (entityMissing) return { done: false, failure: { status: upstream.status, message, entityMissing: true } };
     // Request-scoped rejection (a 4xx that is not an account fault, e.g. a model
     // the provider has turned off): the key is healthy, so no cooldown, and the
     // same target's other accounts would answer the same. A combo may still have

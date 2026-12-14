@@ -1594,6 +1594,144 @@ let codexChats = 0;
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ enabled: true }),
   });
+
+  // A sign-in Google refuses to provision keeps the account (project-less,
+  // test_status failed); chat-time healing must resolve and persist the
+  // project instead of failing until a manual reconnect.
+  await fetch(`${MOCK_BASE}/__ag-mode`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mode: "refuse" }),
+  });
+  const startRefused = await json("/api/oauth/antigravity/start", { method: "POST", cookie });
+  const authorizeRefused = await fetch(startRefused.data.url, { redirect: "manual" });
+  const refusedRedirect = authorizeRefused.headers.get("location") ?? "";
+  const refusedCallback = await fetch(refusedRedirect);
+  check("a refused onboarding still completes the sign-in", refusedCallback.status === 200, refusedCallback.status);
+  const refusedState = new URL(refusedRedirect).searchParams.get("state") ?? "";
+  const refusedOutcome = db
+    .query("SELECT connection_id, error FROM oauth_outcomes WHERE state = ?")
+    .get(refusedState) as { connection_id: string | null; error: string | null } | null;
+  const refusedConnRow = refusedOutcome?.connection_id
+    ? (db
+        .query("SELECT data, test_status, last_error FROM provider_connections WHERE id = ?")
+        .get(refusedOutcome.connection_id) as { data: string; test_status: string; last_error: string | null } | null)
+    : null;
+  check(
+    "a project-less sign-in keeps the account for a later retry",
+    !!refusedConnRow &&
+      refusedConnRow.test_status === "failed" &&
+      !JSON.parse(refusedConnRow.data).project &&
+      /Cloud Code project/.test(String(refusedConnRow.last_error)),
+    { outcome: refusedOutcome, conn: refusedConnRow }
+  );
+  if (refusedOutcome?.connection_id) {
+    await fetch(`${MOCK_BASE}/__ag-mode`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "ready" }),
+    });
+    // Pin routing to the project-less account: every other one steps aside.
+    const rwAg = new Database(join(DATA_DIR, "9r-lite.sqlite"));
+    rwAg.run("UPDATE provider_connections SET is_active = 0 WHERE provider = 'antigravity' AND id != ?", [
+      refusedOutcome.connection_id,
+    ]);
+    rwAg.close();
+    const loadCallsBefore = ((await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any).antigravityLoadCalls;
+    const healed = await json("/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${plaintextKey}` },
+      body: JSON.stringify({ model: "antigravity/gemini-4-hydrogen", messages: [{ role: "user", content: "ping" }] }),
+    });
+    check(
+      "a project-less account is provisioned on first chat use",
+      healed.status === 200 && healed.data?.choices?.[0]?.message?.content === "pong-antigravity",
+      healed.data
+    );
+    await Bun.sleep(200);
+    const healedRow = db
+      .query("SELECT connection_id FROM usage_history ORDER BY id DESC LIMIT 1")
+      .get() as { connection_id: string | null } | null;
+    check(
+      "the healed account serves the chat",
+      healedRow?.connection_id === refusedOutcome.connection_id,
+      { served: healedRow, healed: refusedOutcome.connection_id }
+    );
+    const healedConn = db
+      .query("SELECT data, test_status, last_error FROM provider_connections WHERE id = ?")
+      .get(refusedOutcome.connection_id) as { data: string; test_status: string; last_error: string | null } | null;
+    const healedStats = (await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any;
+    check(
+      "the provisioned project is persisted and marked healthy",
+      !!healedConn &&
+        JSON.parse(healedConn.data).project === "mock-project" &&
+        healedConn.test_status === "ok" &&
+        healedConn.last_error === null &&
+        healedStats.antigravityLoadCalls === loadCallsBefore + 1,
+      { conn: healedConn, loadCalls: { before: loadCallsBefore, after: healedStats.antigravityLoadCalls } }
+    );
+    const healedAgain = await json("/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${plaintextKey}` },
+      body: JSON.stringify({ model: "antigravity/gemini-4-hydrogen", messages: [{ role: "user", content: "ping" }] }),
+    });
+    check(
+      "the healed account keeps serving without re-provisioning",
+      healedAgain.status === 200 &&
+        ((await (await fetch(`${MOCK_BASE}/__stats`)).json()) as any).antigravityLoadCalls === healedStats.antigravityLoadCalls,
+      healedAgain.data
+    );
+    const rwAgRestore = new Database(join(DATA_DIR, "9r-lite.sqlite"));
+    rwAgRestore.run("UPDATE provider_connections SET is_active = 1 WHERE provider = 'antigravity'");
+    rwAgRestore.close();
+  }
+
+  // One account that cannot be prepared must not mask another account's real
+  // answer about the model: the grant list explains the 404, the local 502 is
+  // just one broken connection.
+  await fetch(`${MOCK_BASE}/__ag-claude`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ enabled: false }),
+  });
+  await fetch(`${MOCK_BASE}/__ag-mode`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mode: "refuse" }),
+  });
+  const unmaskedSink = new Database(join(DATA_DIR, "9r-lite.sqlite"));
+  // The onboarding account always holds Claude in the mock; step it aside so
+  // the only possible outcomes are grant 404s and the broken prep.
+  unmaskedSink.run("UPDATE provider_connections SET is_active = 0 WHERE id = ?", [onboardOutcome?.connection_id ?? ""]);
+  unmaskedSink.close();
+  const startUnhealed = await json("/api/oauth/antigravity/start", { method: "POST", cookie });
+  const authorizeUnhealed = await fetch(startUnhealed.data.url, { redirect: "manual" });
+  const unhealedCallback = await fetch(authorizeUnhealed.headers.get("location") ?? "");
+  check("a second refused sign-in completes", unhealedCallback.status === 200, unhealedCallback.status);
+  const masked = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "antigravity/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
+  });
+  const maskedMessage = String(masked.data?.error?.message ?? "");
+  check(
+    "a broken account does not mask another account's grant message",
+    masked.status === 404 && /granted only/.test(maskedMessage) && !/Cloud Code project/.test(maskedMessage),
+    { status: masked.status, maskedMessage }
+  );
+  const unmaskedRestore = new Database(join(DATA_DIR, "9r-lite.sqlite"));
+  unmaskedRestore.run("UPDATE provider_connections SET is_active = 1 WHERE id = ?", [onboardOutcome?.connection_id ?? ""]);
+  unmaskedRestore.close();
+  await fetch(`${MOCK_BASE}/__ag-claude`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ enabled: true }),
+  });
+  await fetch(`${MOCK_BASE}/__ag-mode`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mode: "ready" }),
+  });
 }
 
 // ---------------------------------------------------------------- M2: usage routing graph data
