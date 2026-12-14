@@ -290,8 +290,9 @@ export const PROVIDERS: ProviderDef[] = [
     // sorts traffic by client identity and rejects the bare antigravity/<v> one.
     baseUrl: "https://daily-cloudcode-pa.googleapis.com",
     headers: { "user-agent": "antigravity/hub/2.33.0 darwin/arm64" },
-    // Cloud Code resolves models by suffix-carrying entity ids; a bare id like
-    // "gemini-4-hydrogen" answers "Requested entity was not found."
+    // The (level) suffix only encodes thinking effort: the chat wire strips it
+    // ("claude-sonnet-5-5-medium") and sends the effort as thinkingConfig. A
+    // bare id like "gemini-4-hydrogen" answers "Requested entity was not found."
     models: [
       { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", upstreamModelId: "gemini-4-hydrogen-high(high)" },
       { id: "gemini-4-carbon", label: "Gemini 4 Carbon", upstreamModelId: "gemini-4-carbon-high(high)" },

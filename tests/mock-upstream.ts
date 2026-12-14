@@ -623,10 +623,17 @@ Bun.serve({
       if (body.project !== "mock-project") {
         return Response.json({ error: { message: "missing project" } }, { status: 400 });
       }
-      // Cloud Code only knows suffix-carrying entity ids (9router parity).
-      const entityModels = ["gemini-4-hydrogen-high(high)", "claude-sonnet-5-5-medium(medium)"];
-      if (!entityModels.includes(body.model)) {
+      // Cloud Code entities are the stripped ids; the (effort) suffix never
+      // reaches the wire, the level rides in generationConfig.thinkingConfig.
+      const entityEffort: Record<string, string> = {
+        "gemini-4-hydrogen-high": "high",
+        "claude-sonnet-5-5-medium": "medium",
+      };
+      if (!(body.model in entityEffort)) {
         return Response.json({ error: { message: "Requested entity was not found." } }, { status: 404 });
+      }
+      if (body.request?.generationConfig?.thinkingConfig?.thinkingLevel !== entityEffort[body.model]) {
+        return Response.json({ error: { message: "missing thinking effort" } }, { status: 400 });
       }
       if (!agIdentityOk(body)) {
         return Response.json({ error: { message: "not the IDE client" } }, { status: 403 });

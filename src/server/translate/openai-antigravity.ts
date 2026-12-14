@@ -18,6 +18,19 @@ const ANTIGRAVITY_IDENTITY =
 
 const MAX_OUTPUT_TOKENS = 64000;
 
+// The (level) suffix on catalog entities only encodes thinking effort. Cloud
+// Code resolves the stripped ids ("claude-sonnet-5-5-medium"); sending the
+// suffix literally answers "Requested entity was not found." The effort
+// travels in generationConfig.thinkingConfig instead (9router parity).
+const EFFORT_TIERS = /^(minimal|low|medium|high|xhigh|max|ultra)$/;
+
+function splitEffort(model: string): { wireModel: string; level: string | null } {
+  const m = model.match(/^(.*)\(([^()]+)\)\s*$/);
+  if (!m) return { wireModel: model, level: null };
+  const inner = m[2].trim().toLowerCase();
+  return { wireModel: m[1].trim(), level: EFFORT_TIERS.test(inner) ? inner : null };
+}
+
 function numericSessionId(): string {
   const digest = createHash("sha256").update(`${randomUUID()}${Date.now()}`).digest();
   const n = digest.readBigUInt64BE(0) & 0x7fffffffffffffffn;
@@ -25,16 +38,21 @@ function numericSessionId(): string {
 }
 
 export function openAIToAntigravityRequest(body: Any, upstreamModel: string, project?: string): Any {
-  const request = openAIToGeminiRequest(body, upstreamModel);
+  const { wireModel, level } = splitEffort(upstreamModel);
+  const request = openAIToGeminiRequest(body, wireModel);
   if (request.generationConfig) {
     const gc = request.generationConfig;
     // Gemini 4 rejects sampling params upstream.
-    if (/gemini-4/i.test(upstreamModel)) {
+    if (/gemini-4/i.test(wireModel)) {
       delete gc.temperature;
       delete gc.topP;
       delete gc.topK;
     }
     if (gc.maxOutputTokens > MAX_OUTPUT_TOKENS) gc.maxOutputTokens = MAX_OUTPUT_TOKENS;
+  }
+  if (level) {
+    request.generationConfig = request.generationConfig ?? {};
+    request.generationConfig.thinkingConfig = { thinkingLevel: level, includeThoughts: true };
   }
   const systemParts = Array.isArray(request.systemInstruction?.parts) ? request.systemInstruction.parts : [];
   const hasIdentity = systemParts.some(
@@ -51,7 +69,7 @@ export function openAIToAntigravityRequest(body: Any, upstreamModel: string, pro
   const step = Math.max(1, contents.length * 2 - 1);
   const conversationId = randomUUID();
   const trajectoryId = randomUUID();
-  const usedClaude = String(/claude/i.test(upstreamModel));
+  const usedClaude = String(/claude/i.test(wireModel));
   request.sessionId = numericSessionId();
   request.labels = {
     last_step_index: String(step - 1),
@@ -61,7 +79,7 @@ export function openAIToAntigravityRequest(body: Any, upstreamModel: string, pro
   };
 
   const out: Any = {
-    model: upstreamModel,
+    model: wireModel,
     userAgent: "antigravity",
     requestId: `agent/${conversationId}/${Date.now()}/${trajectoryId}/${step}`,
     request,

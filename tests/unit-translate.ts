@@ -440,6 +440,13 @@ const collect = async <T,>(gen: AsyncGenerator<T>): Promise<T[]> => {
     "gemini-4-hydrogen-high(high)"
   );
   check(
+    "antigravity gemini-4 strips the effort suffix and sends it as thinkingConfig",
+    ag4.model === "gemini-4-hydrogen-high" &&
+      ag4.request.generationConfig.thinkingConfig?.thinkingLevel === "high" &&
+      ag4.request.generationConfig.thinkingConfig?.includeThoughts === true,
+    { model: ag4.model, gc: ag4.request.generationConfig }
+  );
+  check(
     "antigravity gemini-4 drops sampling and caps output",
     ag4.request.generationConfig.temperature === undefined &&
       ag4.request.generationConfig.topP === undefined &&
@@ -447,6 +454,13 @@ const collect = async <T,>(gen: AsyncGenerator<T>): Promise<T[]> => {
     ag4.request.generationConfig
   );
   const agClaude = openAIToAntigravityRequest({ messages: [{ role: "user", content: "hi" }] }, "claude-sonnet-5-5-medium(medium)");
+  check(
+    "antigravity claude resolves the stripped entity with medium effort",
+    agClaude.model === "claude-sonnet-5-5-medium" &&
+      agClaude.request.generationConfig.thinkingConfig?.thinkingLevel === "medium" &&
+      agClaude.request.generationConfig.thinkingConfig?.includeThoughts === true,
+    { model: agClaude.model, gc: agClaude.request.generationConfig }
+  );
   check(
     "antigravity claude labels the trajectory",
     agClaude.request.labels.used_claude === "true" && agClaude.request.labels.used_claude_conservative === "true",
