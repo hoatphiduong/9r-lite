@@ -183,6 +183,11 @@ function antigravityPlatform(): number {
   return 0;
 }
 
+/** Numeric client metadata the Antigravity backend expects on project calls. */
+export function antigravityClientMetadata(): Record<string, number> {
+  return { ideType: 9, platform: antigravityPlatform(), pluginType: 2 };
+}
+
 function antigravityProjectId(value: any): string {
   return String(typeof value === "string" ? value : value?.id ?? "").trim();
 }
@@ -212,7 +217,7 @@ async function provisionAntigravity(def: ProviderDef, accessToken: string): Prom
     "user-agent": def.headers?.["user-agent"] ?? "antigravity/hub/2.33.0 darwin/arm64",
     "x-request-source": "local",
   };
-  const metadata = { ideType: 9, platform: antigravityPlatform(), pluginType: 2 };
+  const metadata = antigravityClientMetadata();
   const account = await antigravityEmail(oauth.userInfoUrl, accessToken);
 
   let project = "";

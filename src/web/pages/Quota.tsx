@@ -39,27 +39,37 @@ function quotaValue(value: number, unit?: string): string {
 }
 
 function WindowBar({ item, win }: { item: QuotaItem; win: QuotaWindow }) {
-  const percent = Math.min(100, Math.max(0, Math.round(win.usedPercent)));
+  const used = Math.min(100, Math.max(0, Math.round(win.usedPercent)));
+  const left = 100 - used;
+  const tone = left > 70 ? "text-success" : left >= 30 ? "text-warning" : "text-danger";
+  const bar = left > 70 ? "bg-success" : left >= 30 ? "bg-warning" : "bg-danger";
   const hasExact = typeof win.remaining === "number" && typeof win.limit === "number";
+  const reset = resetIn(win.resetsAt);
   return (
     <div>
       <div className="flex items-baseline justify-between gap-3 text-xs">
         <span className="text-text-muted">{win.label}</span>
-        <span className="tabular-nums text-text">
-          {hasExact ? `${quotaValue(win.remaining!, win.unit)} remaining / ${quotaValue(win.limit!, win.unit)}` : `${percent}% used`}
-        </span>
+        <span className={cx("font-medium tabular-nums", tone)}>{left}% left</span>
       </div>
       <div
         className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-surface-2"
         role="progressbar"
-        aria-label={`${item.name || item.provider} ${win.label} used`}
-        aria-valuenow={percent}
+        aria-label={`${item.name || item.provider} ${win.label} remaining`}
+        aria-valuenow={left}
         aria-valuemin={0}
         aria-valuemax={100}
       >
-        <div className="h-full rounded-full bg-accent" style={{ width: `${percent}%` }} />
+        <div
+          className={cx("h-full rounded-full transition-[width] duration-300 ease-product", bar)}
+          style={{ width: `${left}%` }}
+        />
       </div>
-      {resetIn(win.resetsAt) && <p className="mt-0.5 text-xs text-text-faint">{resetIn(win.resetsAt)}</p>}
+      <div className="mt-0.5 flex items-baseline justify-between gap-3 text-xs text-text-faint">
+        <span className="tabular-nums">
+          {hasExact ? `${quotaValue(win.remaining!, win.unit)} left / ${quotaValue(win.limit!, win.unit)}` : ""}
+        </span>
+        {reset && <span>{reset}</span>}
+      </div>
     </div>
   );
 }
@@ -245,9 +255,10 @@ export default function Quota() {
 
       <Alert tone="info">
         Provider windows are read from each provider&rsquo;s own usage endpoint every 15 minutes
-        (Claude, Codex, Copilot, Kiro, OpenRouter, Coarena, MiniMax Code). MiniMax Code accounts
-        also claim their daily check-in credits on a schedule. Refresh pulls the windows now; while
-        Auto refresh is on this page reloads the counters every 30 seconds.
+        (Claude, Codex, Copilot, Kiro, OpenRouter, Coarena, Antigravity, MiniMax Code). Antigravity
+        shows its 5-hour and weekly family windows. MiniMax Code accounts also claim their daily
+        check-in credits on a schedule. Refresh pulls the windows now; while Auto refresh is on this
+        page reloads the counters every 30 seconds.
       </Alert>
 
       <Card className="mt-4">

@@ -1424,6 +1424,28 @@ let codexChats = 0;
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ mode: "ready" }),
   });
+
+  const agFirst = db
+    .query("SELECT id FROM provider_connections WHERE provider = 'antigravity' ORDER BY created_at ASC LIMIT 1")
+    .get() as { id: string } | null;
+  const quotaRefresh = await json("/api/usage/quota/refresh", {
+    method: "POST",
+    cookie,
+    body: JSON.stringify({ id: agFirst?.id }),
+  });
+  check("antigravity quota refresh reads the summary", quotaRefresh.data?.synced === 1, quotaRefresh.data);
+  const quotaList = await json("/api/usage/quota", { cookie });
+  const agItem = (quotaList.data?.items ?? []).find((i: any) => i.id === agFirst?.id);
+  const agWindows = agItem?.providerQuota?.windows ?? [];
+  check(
+    "antigravity quota shows 5h and weekly family windows",
+    agWindows.length === 3 &&
+      agWindows.some((w: any) => w.label === "Gemini 4 Argon (5h)" && w.usedPercent === 50) &&
+      agWindows.some((w: any) => w.label === "Gemini 4 Argon (Weekly)" && w.usedPercent === 10) &&
+      agWindows.some((w: any) => w.label === "Claude & GPT (5h)" && w.usedPercent === 100),
+    agWindows
+  );
+  check("antigravity quota plan comes from loadCodeAssist", agItem?.providerQuota?.plan === "Pro", agItem?.providerQuota);
 }
 
 // ---------------------------------------------------------------- M2: usage routing graph data

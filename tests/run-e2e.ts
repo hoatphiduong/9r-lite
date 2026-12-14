@@ -109,6 +109,7 @@ try {
         OAUTH_ANTIGRAVITY_USERINFO_URL: `${MOCK_BASE}/oauth/userinfo`,
         OAUTH_ANTIGRAVITY_LOAD_CODE_ASSIST_URL: `${MOCK_BASE}/antigravity/v1internal:loadCodeAssist`,
         OAUTH_ANTIGRAVITY_ONBOARD_USER_URL: `${MOCK_BASE}/antigravity/v1internal:onboardUser`,
+        PROVIDER_ANTIGRAVITY_QUOTA_URL: `${MOCK_BASE}/antigravity/v1internal:retrieveUserQuotaSummary`,
         "OAUTH_MINIMAX-CODE-GLOBAL_CLIENT_ID": "mcode-public",
         "OAUTH_MINIMAX-CODE-GLOBAL_DEVICE_URL": `${MOCK_BASE}/oauth/minimax/device`,
         "OAUTH_MINIMAX-CODE-GLOBAL_TOKEN_URL": `${MOCK_BASE}/oauth/minimax/token`,

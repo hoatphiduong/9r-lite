@@ -531,6 +531,35 @@ Bun.serve({
       return Response.json({
         cloudaicompanionProject: "mock-project",
         allowedTiers: [{ id: "legacy-tier", isDefault: true }],
+        currentTier: { id: "g1-pro-tier", name: "Pro" },
+        paidTier: { id: "g1-pro-tier", name: "Pro" },
+      });
+    }
+
+    if (req.method === "POST" && url.pathname === "/antigravity/v1internal:retrieveUserQuotaSummary") {
+      const auth = req.headers.get("authorization");
+      if (auth !== "Bearer access-ag-1" && auth !== "Bearer access-ag-refreshed") return unauthorized();
+      if (req.headers.get("x-client-name") !== "antigravity") {
+        return Response.json({ error: { message: "missing client identity" } }, { status: 403 });
+      }
+      const body = (await req.json().catch(() => ({}))) as Record<string, any>;
+      if (body.project !== "mock-project") {
+        return Response.json({ error: { message: "missing project" } }, { status: 400 });
+      }
+      return Response.json({
+        groups: [
+          {
+            displayName: "Gemini 4 Argon",
+            buckets: [
+              { window: "5h", remainingFraction: 0.5, resetTime: "2030-01-01T03:00:00Z" },
+              { window: "weekly", remainingFraction: 0.9, resetTime: "2030-01-05T00:00:00Z" },
+            ],
+          },
+          {
+            displayName: "Claude & GPT",
+            buckets: [{ window: "5h", remainingFraction: 0, resetTime: "2030-01-01T04:00:00Z" }],
+          },
+        ],
       });
     }
 

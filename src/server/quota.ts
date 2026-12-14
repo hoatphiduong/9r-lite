@@ -5,9 +5,9 @@
 
 import { db } from "./db";
 import { decryptSecret } from "./crypto";
-import { ensureFreshToken } from "./oauth";
+import { antigravityClientMetadata, ensureFreshToken } from "./oauth";
 import { miniMaxUserID, readMiniMaxUsage, saveMiniMaxUserID } from "./minimaxCode";
-import { FREEPI_ORIGIN, QODER_HEADERS, QODER_ORIGIN } from "./providers/registry";
+import { FREEPI_ORIGIN, getProvider, QODER_HEADERS, QODER_ORIGIN } from "./providers/registry";
 import type { ConnRow } from "./router";
 
 export type QuotaWindow = {
@@ -135,6 +135,80 @@ function windowLabel(seconds: number | null): string {
   if (seconds >= 6.5 * 86400) return "Weekly";
   if (seconds >= 20 * 3600) return "Daily";
   return `${Math.round(seconds / 3600)}-hour`;
+}
+
+// Antigravity meters quota per model family: 5h session windows plus weekly
+// buckets from retrieveUserQuotaSummary. Per-model remaining from
+// fetchAvailableModels backs the same families up when the summary is absent.
+const AG_FAMILIES: { pattern: RegExp; id: string; label: string }[] = [
+  { pattern: /argon/i, id: "argon", label: "Gemini 4 Argon" },
+  { pattern: /gemini/i, id: "gemini", label: "Gemini" },
+  { pattern: /claude|gpt/i, id: "claude_gpt", label: "Claude & GPT" },
+];
+
+function agFamily(text: string) {
+  return AG_FAMILIES.find((f) => f.pattern.test(text)) ?? null;
+}
+
+export function antigravitySummaryWindows(payload: any): QuotaWindow[] {
+  const groups = Array.isArray(payload?.groups)
+    ? payload.groups
+    : Array.isArray(payload?.quotaSummary?.groups)
+      ? payload.quotaSummary.groups
+      : [];
+  const windows: QuotaWindow[] = [];
+  const seen = new Set<string>();
+  for (const group of groups) {
+    const family = agFamily(String(group?.displayName ?? ""));
+    if (!family) continue;
+    for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
+      const windowType = String(bucket?.window ?? "").toLowerCase();
+      const text = `${bucket?.bucketId ?? ""} ${bucket?.displayName ?? ""}`.toLowerCase();
+      const weekly = windowType === "weekly" || text.includes("weekly");
+      const session =
+        windowType === "5h" || windowType === "daily" || text.includes("five hour") || text.includes("5h") || text.includes("daily");
+      if (!weekly && !session) continue;
+      if (weekly && bucket?.disabled === true) continue;
+      const fraction = bucket?.disabled === true ? 0 : Number(bucket?.remainingFraction);
+      if (!Number.isFinite(fraction)) continue;
+      const id = `${family.id}_${weekly ? "weekly" : "session"}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const left = Math.min(1, Math.max(0, fraction));
+      windows.push({
+        id,
+        label: `${family.label} (${weekly ? "Weekly" : "5h"})`,
+        usedPercent: pct(Math.round((1 - left) * 10_000) / 100),
+        resetsAt: toMs(bucket?.resetTime),
+      });
+    }
+  }
+  return windows;
+}
+
+export function antigravityModelWindows(models: Record<string, any>): QuotaWindow[] {
+  const byFamily = new Map<string, { left: number; resetAt: number | null; label: string }>();
+  for (const [key, info] of Object.entries(models ?? {})) {
+    if (info?.isInternal) continue;
+    const fraction = Number(info?.quotaInfo?.remainingFraction);
+    if (!Number.isFinite(fraction)) continue;
+    const family = agFamily(key);
+    if (!family) continue;
+    const left = Math.min(1, Math.max(0, fraction));
+    const resetAt = toMs(info?.quotaInfo?.resetTime);
+    const cur = byFamily.get(family.id);
+    if (!cur) byFamily.set(family.id, { left, resetAt, label: family.label });
+    else {
+      cur.left = Math.min(cur.left, left);
+      if (resetAt && (!cur.resetAt || resetAt > cur.resetAt)) cur.resetAt = resetAt;
+    }
+  }
+  return [...byFamily.entries()].map(([id, f]) => ({
+    id: `${id}_session`,
+    label: `${f.label} (5h)`,
+    usedPercent: pct(Math.round((1 - f.left) * 10_000) / 100),
+    resetsAt: f.resetAt,
+  }));
 }
 
 const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
@@ -468,6 +542,74 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
       const out = await readMiniMaxUsage(conn.provider, token, miniMaxUserID(conn));
       saveMiniMaxUserID(conn, out.userID);
       return { windows: out.windows, plan: out.plan };
+    },
+  },
+
+  // Antigravity reads quota with the same desktop-client fingerprints the
+  // sign-in uses. retrieveUserQuotaSummary answers the family windows;
+  // fetchAvailableModels is the fallback when the summary is unavailable.
+  antigravity: {
+    authTypes: ["oauth"],
+    run: async ({ data, token }) => {
+      const def = getProvider("antigravity");
+      const base = (def?.baseUrl ?? "https://daily-cloudcode-pa.googleapis.com").replace(/\/+$/, "");
+      const headers: Record<string, string> = {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        accept: "application/json",
+        "user-agent": def?.headers?.["user-agent"] ?? "antigravity/hub/2.33.0 darwin/arm64",
+        "x-request-source": "local",
+        "x-client-name": "antigravity",
+        "x-client-version": "2.33.0",
+      };
+      let project = typeof data.project === "string" ? data.project.trim() : "";
+      let plan: string | null = null;
+      if (def?.oauth?.loadCodeAssistUrl) {
+        const res = await fetch(def.oauth.loadCodeAssistUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ metadata: antigravityClientMetadata(), mode: 1 }),
+          signal: AbortSignal.timeout(TIMEOUT),
+        });
+        const json = await readJson(res);
+        if (res.ok) {
+          const raw = json.cloudaicompanionProject;
+          const fromLoad = typeof raw === "string" ? raw : raw?.id;
+          if (!project && typeof fromLoad === "string") project = fromLoad;
+          if (typeof json.currentTier?.name === "string") plan = json.currentTier.name;
+        }
+      }
+      const body = JSON.stringify(project ? { project } : {});
+      const summaryUrl = quotaUrl("antigravity", `${base}/v1internal:retrieveUserQuotaSummary`);
+      const summaryRes = await fetch(summaryUrl, {
+        method: "POST",
+        headers,
+        body,
+        signal: AbortSignal.timeout(TIMEOUT),
+      });
+      const summary = await readJson(summaryRes);
+      let windows = summaryRes.ok ? antigravitySummaryWindows(summary) : [];
+      if (!windows.length) {
+        const modelsUrl =
+          process.env.PROVIDER_ANTIGRAVITY_AVAILABLE_MODELS_URL || `${base}/v1internal:fetchAvailableModels`;
+        const modelsRes = await fetch(modelsUrl, {
+          method: "POST",
+          headers,
+          body,
+          signal: AbortSignal.timeout(TIMEOUT),
+        });
+        const models = await readJson(modelsRes);
+        if (modelsRes.ok) windows = antigravityModelWindows(models?.models ?? {});
+      }
+      return {
+        windows,
+        plan,
+        note: windows.length
+          ? null
+          : project
+            ? "Antigravity returned no quota numbers for this account yet."
+            : "No Cloud Code project is linked to this account, so there is no quota to read.",
+      };
     },
   },
 };
