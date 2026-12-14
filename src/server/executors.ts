@@ -5,6 +5,7 @@ import { decryptSecret } from "./crypto";
 import { ensureFreshToken } from "./oauth";
 import { nodeFor, type ConnRow } from "./router";
 import { geminiUrl } from "./translate/openai-gemini";
+import { fetchAntigravityGrants, grantAdjustedUpstream } from "./antigravity";
 
 export type Exec = {
   provider: string; // registry id, 'openai-compatible' or 'node:<prefix>'
@@ -141,10 +142,14 @@ export async function buildExec(
     // Cloud Code buckets requests by client; without the IDE UA even valid
     // entity ids answer "Requested entity was not found."
     headers["user-agent"] = def.headers?.["user-agent"] ?? "antigravity/hub/2.33.0 darwin/arm64";
+    // Plans differ in which effort tier of an entity they grant (…-high but
+    // not …-medium), so resolve the catalog id against the account's real list.
+    const configured = def.models.find((m) => m.id === target.model)?.upstreamModelId ?? target.model;
+    const grants = await fetchAntigravityGrants(conn.id, token, project);
     return {
       provider: def.id,
       format: "antigravity",
-      model: def.models.find((m) => m.id === target.model)?.upstreamModelId ?? target.model,
+      model: grantAdjustedUpstream(configured, grants),
       url: `${base}/v1internal:streamGenerateContent?alt=sse`,
       headers,
       connectionId: conn.id,

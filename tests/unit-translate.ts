@@ -21,6 +21,7 @@ import {
 import { openAIToCodexRequest, codexChunks } from "../src/server/translate/openai-codex";
 import { openAIToKiroRequest, kiroChunks } from "../src/server/translate/openai-kiro";
 import { openAIToAntigravityRequest, antigravityChunks } from "../src/server/translate/openai-antigravity";
+import { grantAdjustedUpstream } from "../src/server/antigravity";
 import { sseEvents, sseStream, estimateMessagesTokens } from "../src/server/translate/sse";
 
 let failures = 0;
@@ -465,6 +466,36 @@ const collect = async <T,>(gen: AsyncGenerator<T>): Promise<T[]> => {
     "antigravity claude labels the trajectory",
     agClaude.request.labels.used_claude === "true" && agClaude.request.labels.used_claude_conservative === "true",
     agClaude.request.labels
+  );
+  const agOpusHigh = openAIToAntigravityRequest({ messages: [{ role: "user", content: "hi" }] }, "claude-opus-5-5-high(high)");
+  check(
+    "antigravity claude tier entities keep their own effort",
+    agOpusHigh.model === "claude-opus-5-5-high" &&
+      agOpusHigh.request.generationConfig.thinkingConfig?.thinkingLevel === "high",
+    { model: agOpusHigh.model, gc: agOpusHigh.request.generationConfig }
+  );
+  check(
+    "granted exact entity is kept as configured",
+    grantAdjustedUpstream("claude-opus-5-5-medium(medium)", ["claude-opus-5-5-medium", "gemini-4-argon-high"]) ===
+      "claude-opus-5-5-medium(medium)"
+  );
+  check(
+    "base claude resolves to the granted effort tier",
+    grantAdjustedUpstream("claude-opus-5-5-medium(medium)", ["claude-opus-5-5-high"]) === "claude-opus-5-5-high(high)"
+  );
+  check(
+    "a family absent from the grants keeps the configured entity",
+    grantAdjustedUpstream("claude-opus-5-5-medium(medium)", ["gemini-4-argon-high"]) ===
+      "claude-opus-5-5-medium(medium)"
+  );
+  check(
+    "gemini families resolve the same way",
+    grantAdjustedUpstream("gemini-4-hydrogen-high(high)", ["gemini-4-hydrogen-low"]) === "gemini-4-hydrogen-low(low)"
+  );
+  check(
+    "unknown grants fall back to the configured entity",
+    grantAdjustedUpstream("claude-opus-5-5-medium(medium)", null) === "claude-opus-5-5-medium(medium)" &&
+      grantAdjustedUpstream("claude-sonnet-4-6", ["claude-sonnet-4-6"]) === "claude-sonnet-4-6"
   );
 
   const stream = sseStream(async (emit) => {

@@ -9,6 +9,7 @@ import { antigravityClientMetadata, ensureFreshToken } from "./oauth";
 import { miniMaxUserID, readMiniMaxUsage, saveMiniMaxUserID } from "./minimaxCode";
 import { FREEPI_ORIGIN, getProvider, QODER_HEADERS, QODER_ORIGIN } from "./providers/registry";
 import type { ConnRow } from "./router";
+import { rememberAntigravityGrants } from "./antigravity";
 
 export type QuotaWindow = {
   id: string;
@@ -566,7 +567,7 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
   // when the summary is unavailable.
   antigravity: {
     authTypes: ["oauth"],
-    run: async ({ data, token }) => {
+    run: async ({ conn, data, token }) => {
       const def = getProvider("antigravity");
       const base = (def?.baseUrl ?? "https://daily-cloudcode-pa.googleapis.com").replace(/\/+$/, "");
       const headers: Record<string, string> = {
@@ -627,6 +628,9 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
       const granted = models
         ? Object.keys(models).filter((id) => !models![id]?.isInternal).sort()
         : [];
+      // Chat resolves catalog ids against this same list, so a quota refresh
+      // keeps the grants cache in step with the account's current entities.
+      if (models) rememberAntigravityGrants(conn.id, granted);
       const grantedNote = granted.length
         ? `Granted models: ${granted.slice(0, 30).join(", ")}${granted.length > 30 ? ` (+${granted.length - 30} more)` : ""}`
         : null;

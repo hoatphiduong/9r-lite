@@ -1397,6 +1397,46 @@ let codexChats = 0;
     chatClaude.data?.usage
   );
 
+  // Plans grant individual effort tiers: this mock account has Opus only at
+  // high, so the base id (medium) must resolve to the granted tier.
+  const chatOpus = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "antigravity/claude-opus-5-5", messages: [{ role: "user", content: "ping" }] }),
+  });
+  check(
+    "antigravity base claude id routes to the granted effort tier",
+    chatOpus.status === 200 && chatOpus.data?.choices?.[0]?.message?.content === "pong-antigravity",
+    chatOpus.data
+  );
+
+  // The same account without the Claude family: the opaque Cloud Code 404 must
+  // be answered with the account's real grant list.
+  await fetch(`${MOCK_BASE}/__ag-claude`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ enabled: false }),
+  });
+  const chatUngranted = await json("/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${plaintextKey}` },
+    body: JSON.stringify({ model: "antigravity/claude-sonnet-5-5", messages: [{ role: "user", content: "ping" }] }),
+  });
+  const ungrantedMessage = String(chatUngranted.data?.error?.message ?? "");
+  check(
+    "an ungranted claude family error names the granted models",
+    chatUngranted.status === 404 &&
+      ungrantedMessage.includes("Requested entity was not found") &&
+      ungrantedMessage.includes("gemini-4-argon-high") &&
+      !ungrantedMessage.includes("chat_20706"),
+    chatUngranted.data
+  );
+  await fetch(`${MOCK_BASE}/__ag-claude`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ enabled: true }),
+  });
+
   // 9router parity: an account that never ran the Antigravity IDE has no Cloud
   // Code project, so the sign-in has to provision one through onboardUser.
   const modeSwitch = await fetch(`${MOCK_BASE}/__ag-mode`, {

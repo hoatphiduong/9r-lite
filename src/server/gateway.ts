@@ -39,6 +39,7 @@ import { geminiResponseToOpenAI, openAIToGeminiRequest } from "./translate/opena
 import { codexChunks, openAIToCodexRequest } from "./translate/openai-codex";
 import { kiroChunks, openAIToKiroRequest } from "./translate/openai-kiro";
 import { antigravityChunks, openAIToAntigravityRequest } from "./translate/openai-antigravity";
+import { antigravityEntityErrorMessage } from "./antigravity";
 import {
   aggregateChunks,
   claudeChunks,
@@ -517,6 +518,13 @@ async function attemptOnce(
       message = parsed?.error?.message || parsed?.message || message;
     } catch {
       if (text) message = text.slice(0, 300);
+    }
+    // "Requested entity was not found." says nothing about why; the account's
+    // real grant list usually does (a family that was never granted, or a plan
+    // that carries only some effort tiers).
+    if (exec.format === "antigravity" && conn && /requested entity was not found/i.test(message)) {
+      const token = (exec.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
+      if (token) message = await antigravityEntityErrorMessage(message, conn.id, token, exec.project ?? "", exec.model);
     }
     attemptLog("error", null, {
       upstreamStatus: upstream.status,

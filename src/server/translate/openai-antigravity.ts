@@ -24,7 +24,7 @@ const MAX_OUTPUT_TOKENS = 64000;
 // travels in generationConfig.thinkingConfig instead (9router parity).
 const EFFORT_TIERS = /^(minimal|low|medium|high|xhigh|max|ultra)$/;
 
-function splitEffort(model: string): { wireModel: string; level: string | null } {
+export function splitEffort(model: string): { wireModel: string; level: string | null } {
   const m = model.match(/^(.*)\(([^()]+)\)\s*$/);
   if (!m) return { wireModel: model, level: null };
   const inner = m[2].trim().toLowerCase();

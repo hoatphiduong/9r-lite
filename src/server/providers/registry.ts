@@ -293,15 +293,24 @@ export const PROVIDERS: ProviderDef[] = [
     // The (level) suffix only encodes thinking effort: the chat wire strips it
     // ("claude-sonnet-5-5-medium") and sends the effort as thinkingConfig. A
     // bare id like "gemini-4-hydrogen" answers "Requested entity was not found."
+    // Accounts are granted individual effort tiers, so each tier is its own
+    // model; the base ids resolve to whichever tier the account actually has.
     models: [
       { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", upstreamModelId: "gemini-4-hydrogen-high(high)" },
       { id: "gemini-4-carbon", label: "Gemini 4 Carbon", upstreamModelId: "gemini-4-carbon-high(high)" },
       { id: "gemini-4-argon", label: "Gemini 4 Argon", upstreamModelId: "gemini-4-argon-high(high)" },
       { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", upstreamModelId: "gemini-3.8-flash-medium(medium)" },
       { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", upstreamModelId: "claude-sonnet-5-5-medium(medium)" },
+      { id: "claude-sonnet-5-5-max", label: "Claude Sonnet 5.5 (Max)", upstreamModelId: "claude-sonnet-5-5-max(max)" },
+      { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)", upstreamModelId: "claude-sonnet-5-5-high(high)" },
+      { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)", upstreamModelId: "claude-sonnet-5-5-low(low)" },
       { id: "claude-opus-5-5", label: "Claude Opus 5.5", upstreamModelId: "claude-opus-5-5-medium(medium)" },
+      { id: "claude-opus-5-5-max", label: "Claude Opus 5.5 (Max)", upstreamModelId: "claude-opus-5-5-max(max)" },
+      { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)", upstreamModelId: "claude-opus-5-5-high(high)" },
+      { id: "claude-opus-5-5-low", label: "Claude Opus 5.5 (Low)", upstreamModelId: "claude-opus-5-5-low(low)" },
       { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
       { id: "claude-opus-4-6-thinking", label: "Claude Opus 4.6 (Thinking)" },
+      { id: "gpt-oss-120b-medium", label: "GPT-OSS 120B (Medium)" },
     ],
     oauth: {
       kind: "code",

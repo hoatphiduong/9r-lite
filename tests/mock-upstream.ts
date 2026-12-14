@@ -600,6 +600,9 @@ Bun.serve({
       };
       if (antigravityFlow.claudeModels) {
         models["claude-sonnet-5-5-medium"] = { quotaInfo: { remainingFraction: 0, resetTime: "2030-01-01T04:00:00Z" } };
+        // Opus is granted only at its high tier: the base catalog id must be
+        // routed to the granted entity instead of the medium default.
+        models["claude-opus-5-5-high"] = { quotaInfo: { remainingFraction: 0.3, resetTime: "2030-01-01T04:00:00Z" } };
       }
       return Response.json({ models });
     }
@@ -625,9 +628,13 @@ Bun.serve({
       }
       // Cloud Code entities are the stripped ids; the (effort) suffix never
       // reaches the wire, the level rides in generationConfig.thinkingConfig.
+      // An account without the Claude family cannot resolve its entities at
+      // all, so the flag gates the entities too, not just the grant list.
       const entityEffort: Record<string, string> = {
         "gemini-4-hydrogen-high": "high",
-        "claude-sonnet-5-5-medium": "medium",
+        ...(antigravityFlow.claudeModels
+          ? { "claude-sonnet-5-5-medium": "medium", "claude-opus-5-5-high": "high" }
+          : {}),
       };
       if (!(body.model in entityEffort)) {
         return Response.json({ error: { message: "Requested entity was not found." } }, { status: 404 });
