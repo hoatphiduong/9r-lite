@@ -211,6 +211,21 @@ export function antigravityModelWindows(models: Record<string, any>): QuotaWindo
   }));
 }
 
+// fetchAvailableModels lists only the families the account may actually use,
+// so a summary bucket for a family with no usable model (a Pro account before
+// the Claude family is granted) must not surface as a 0% window.
+function availableFamilyWindows(windows: QuotaWindow[], models: Record<string, any>): QuotaWindow[] {
+  const present = new Set<string>();
+  for (const [key, info] of Object.entries(models)) {
+    if (info?.isInternal) continue;
+    if (!Number.isFinite(Number(info?.quotaInfo?.remainingFraction))) continue;
+    const family = agFamily(key);
+    if (family) present.add(family.id);
+  }
+  if (!present.size) return windows;
+  return windows.filter((w) => present.has(w.id.replace(/_(weekly|session)$/, "")));
+}
+
 const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
   claude: {
     authTypes: ["oauth"],
@@ -546,8 +561,9 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
   },
 
   // Antigravity reads quota with the same desktop-client fingerprints the
-  // sign-in uses. retrieveUserQuotaSummary answers the family windows;
-  // fetchAvailableModels is the fallback when the summary is unavailable.
+  // sign-in uses. retrieveUserQuotaSummary answers the family windows and
+  // fetchAvailableModels both gates them by account access and backs them up
+  // when the summary is unavailable.
   antigravity: {
     authTypes: ["oauth"],
     run: async ({ data, token }) => {
@@ -580,6 +596,20 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
         }
       }
       const body = JSON.stringify(project ? { project } : {});
+      // Which families the account can use at all gates the summary windows.
+      const modelsUrl =
+        process.env.PROVIDER_ANTIGRAVITY_AVAILABLE_MODELS_URL || `${base}/v1internal:fetchAvailableModels`;
+      let models: Record<string, any> | null = null;
+      const modelsRes = await fetch(modelsUrl, {
+        method: "POST",
+        headers,
+        body,
+        signal: AbortSignal.timeout(TIMEOUT),
+      });
+      const modelsJson = await readJson(modelsRes);
+      if (modelsRes.ok && modelsJson?.models && typeof modelsJson.models === "object") {
+        models = modelsJson.models as Record<string, any>;
+      }
       const summaryUrl = quotaUrl("antigravity", `${base}/v1internal:retrieveUserQuotaSummary`);
       const summaryRes = await fetch(summaryUrl, {
         method: "POST",
@@ -589,18 +619,8 @@ const QUOTA_FETCHERS: Record<string, QuotaFetcher> = {
       });
       const summary = await readJson(summaryRes);
       let windows = summaryRes.ok ? antigravitySummaryWindows(summary) : [];
-      if (!windows.length) {
-        const modelsUrl =
-          process.env.PROVIDER_ANTIGRAVITY_AVAILABLE_MODELS_URL || `${base}/v1internal:fetchAvailableModels`;
-        const modelsRes = await fetch(modelsUrl, {
-          method: "POST",
-          headers,
-          body,
-          signal: AbortSignal.timeout(TIMEOUT),
-        });
-        const models = await readJson(modelsRes);
-        if (modelsRes.ok) windows = antigravityModelWindows(models?.models ?? {});
-      }
+      if (windows.length && models) windows = availableFamilyWindows(windows, models);
+      if (!windows.length && models) windows = antigravityModelWindows(models);
       return {
         windows,
         plan,

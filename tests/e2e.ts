@@ -1446,6 +1446,28 @@ let codexChats = 0;
     agWindows
   );
   check("antigravity quota plan comes from loadCodeAssist", agItem?.providerQuota?.plan === "Pro", agItem?.providerQuota);
+
+  // A Pro account the Claude family is not granted to yet: available models
+  // carry no claude entries, so the summary's Claude bucket must stay hidden.
+  await fetch(`${MOCK_BASE}/__ag-claude`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ enabled: false }),
+  });
+  await json("/api/usage/quota/refresh", { method: "POST", cookie, body: JSON.stringify({ id: agFirst?.id }) });
+  const noClaudeList = await json("/api/usage/quota", { cookie });
+  const noClaudeItem = (noClaudeList.data?.items ?? []).find((i: any) => i.id === agFirst?.id);
+  const noClaudeWindows = noClaudeItem?.providerQuota?.windows ?? [];
+  check(
+    "antigravity hides families the account has no models for",
+    noClaudeWindows.length === 2 && noClaudeWindows.every((w: any) => !String(w.label).includes("Claude")),
+    noClaudeWindows
+  );
+  await fetch(`${MOCK_BASE}/__ag-claude`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ enabled: true }),
+  });
 }
 
 // ---------------------------------------------------------------- M2: usage routing graph data

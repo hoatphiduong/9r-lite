@@ -29,8 +29,9 @@ const mockStats: {
 
 // "ready" answers loadCodeAssist with a project; "onboard" pretends the account
 // never ran the Antigravity IDE, so the sign-in has to provision one via
-// onboardUser like the desktop client does on first launch.
-const antigravityFlow = { mode: "ready" as "ready" | "onboard" };
+// onboardUser like the desktop client does on first launch. claudeModels off
+// simulates a Pro account the Claude family has not been granted to yet.
+const antigravityFlow = { mode: "ready" as "ready" | "onboard", claudeModels: true };
 
 const enc = new TextEncoder();
 
@@ -141,6 +142,11 @@ Bun.serve({
       const body = (await req.json().catch(() => ({}))) as Record<string, any>;
       antigravityFlow.mode = body.mode === "onboard" ? "onboard" : "ready";
       return Response.json({ ok: true, mode: antigravityFlow.mode });
+    }
+    if (req.method === "POST" && url.pathname === "/__ag-claude") {
+      const body = (await req.json().catch(() => ({}))) as Record<string, any>;
+      antigravityFlow.claudeModels = body.enabled !== false;
+      return Response.json({ ok: true, claudeModels: antigravityFlow.claudeModels });
     }
     if (req.method === "POST" && url.pathname.endsWith("/v1/chat/completions")) mockStats.chatRequests += 1;
 
@@ -561,6 +567,27 @@ Bun.serve({
           },
         ],
       });
+    }
+
+    if (req.method === "POST" && url.pathname === "/antigravity/v1internal:fetchAvailableModels") {
+      const auth = req.headers.get("authorization");
+      if (auth !== "Bearer access-ag-1" && auth !== "Bearer access-ag-refreshed") return unauthorized();
+      if (req.headers.get("x-client-name") !== "antigravity") {
+        return Response.json({ error: { message: "missing client identity" } }, { status: 403 });
+      }
+      const body = (await req.json().catch(() => ({}))) as Record<string, any>;
+      if (body.project !== "mock-project") {
+        return Response.json({ error: { message: "missing project" } }, { status: 400 });
+      }
+      const models: Record<string, any> = {
+        "gemini-4-argon-high": { quotaInfo: { remainingFraction: 0.5, resetTime: "2030-01-01T03:00:00Z" } },
+        "gemini-3.8-flash-medium": { quotaInfo: { remainingFraction: 0.8, resetTime: "2030-01-01T03:00:00Z" } },
+        "chat_20706": { isInternal: true },
+      };
+      if (antigravityFlow.claudeModels) {
+        models["claude-sonnet-5-5-medium"] = { quotaInfo: { remainingFraction: 0, resetTime: "2030-01-01T04:00:00Z" } };
+      }
+      return Response.json({ models });
     }
 
     if (req.method === "POST" && url.pathname === "/antigravity/v1internal:onboardUser") {
