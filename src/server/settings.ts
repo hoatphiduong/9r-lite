@@ -35,6 +35,7 @@ type FullSettings = {
   custom_system_prompt: string | null;
   headroom_enabled: number;
   headroom_url: string | null;
+  rea_allow_enabled: number;
   enable_translator: number;
 };
 
@@ -62,6 +63,7 @@ function publicSettings() {
       ponytail: s.ponytail_mode,
       customPrompt: s.custom_system_prompt ?? "",
       headroom: { enabled: !!s.headroom_enabled, url: s.headroom_url ?? "" },
+      reaAllow: !!s.rea_allow_enabled,
     },
   };
 }

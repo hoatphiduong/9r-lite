@@ -527,6 +527,10 @@ const MIGRATIONS: Migration[] = [
     key: "015-sequential-keys",
     sql: `ALTER TABLE provider_connections ADD COLUMN sequential INTEGER NOT NULL DEFAULT 0;`,
   },
+  {
+    key: "016-settings-rea-allow",
+    sql: `ALTER TABLE settings ADD COLUMN rea_allow_enabled INTEGER NOT NULL DEFAULT 0;`,
+  },
 ];
 
 export function runMigrations(db: Database) {

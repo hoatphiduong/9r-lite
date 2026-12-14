@@ -11,6 +11,7 @@ type Row = {
   custom_system_prompt: string | null;
   headroom_enabled: number;
   headroom_url: string | null;
+  rea_allow_enabled: number;
 };
 
 function read(): Row {
@@ -24,6 +25,7 @@ function toItem(row: Row) {
     ponytail: row.ponytail_mode,
     customPrompt: row.custom_system_prompt ?? "",
     headroom: { enabled: !!row.headroom_enabled, url: row.headroom_url ?? "" },
+    reaAllow: !!row.rea_allow_enabled,
   };
 }
 
@@ -50,6 +52,9 @@ tokenSaverRoutes.patch("/", async (c) => {
   }
   if (typeof body.customPrompt === "string") {
     db.run("UPDATE settings SET custom_system_prompt = ? WHERE id = 1", [body.customPrompt.slice(0, 4000) || null]);
+  }
+  if (typeof body.reaAllow === "boolean") {
+    db.run("UPDATE settings SET rea_allow_enabled = ? WHERE id = 1", [body.reaAllow ? 1 : 0]);
   }
   if (body.headroom && typeof body.headroom === "object") {
     const headroom = body.headroom as { enabled?: unknown; url?: unknown };

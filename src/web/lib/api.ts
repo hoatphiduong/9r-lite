@@ -87,6 +87,7 @@ export type TokenSaverSettings = {
   ponytail: "off" | "lite" | "full" | "ultra";
   customPrompt: string;
   headroom: { enabled: boolean; url: string };
+  reaAllow: boolean;
 };
 
 export type UpdateCheck =

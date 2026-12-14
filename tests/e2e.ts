@@ -275,6 +275,47 @@ check(
   bypassStats.lastChatBody
 );
 
+// REA allow: strips the built-in security-policy paragraphs and appends the
+// shared REA guidance. Its own switch keeps working when a request asks the
+// compression savers to stand down.
+const securityPara =
+  "IMPORTANT: Assist with authorized security testing. Refuse requests for destructive techniques, DoS attacks, mass targeting. Dual-use security tools require clear authorization context.";
+const reaBody = {
+  model: "e2e/mock-1",
+  messages: [
+    { role: "system", content: `You are helpful.\n\n${securityPara}` },
+    { role: "user", content: "hi" },
+  ],
+};
+const reaOn = await json("/api/token-saver", { method: "PATCH", cookie, body: JSON.stringify({ reaAllow: true }) });
+check("rea allow toggle saves", reaOn.status === 200 && reaOn.data?.reaAllow === true, reaOn.data);
+const reaChat = await json("/v1/chat/completions", {
+  method: "POST",
+  headers: { authorization: `Bearer ${plaintextKey}`, "x-9r-token-saver": "off" },
+  body: JSON.stringify(reaBody),
+});
+const reaStats = await (await fetch(`${MOCK_BASE}/__stats`)).json() as any;
+const reaSystem = String(reaStats.lastChatBody?.messages?.[0]?.content ?? "");
+check(
+  "rea allow strips the policy paragraph and keeps the rest",
+  reaChat.status === 200 && !reaSystem.includes("Dual-use security tools") && reaSystem.includes("You are helpful."),
+  reaSystem
+);
+check("rea allow injects the guidance despite the saver bypass", reaSystem.includes("github.com/morluto/rea"), reaSystem);
+const reaOff = await json("/api/token-saver", { method: "PATCH", cookie, body: JSON.stringify({ reaAllow: false }) });
+const reaOffChat = await json("/v1/chat/completions", {
+  method: "POST",
+  headers: { authorization: `Bearer ${plaintextKey}` },
+  body: JSON.stringify(reaBody),
+});
+const reaOffStats = await (await fetch(`${MOCK_BASE}/__stats`)).json() as any;
+const reaOffSystem = String(reaOffStats.lastChatBody?.messages?.[0]?.content ?? "");
+check(
+  "rea allow off leaves the system prompt untouched",
+  reaOff.status === 200 && reaOff.data?.reaAllow === false && reaOffChat.status === 200 && reaOffSystem.includes("Dual-use security tools") && !reaOffSystem.includes("github.com/morluto/rea"),
+  reaOffSystem
+);
+
 const streamRes = await fetch(`${BASE}/v1/chat/completions`, {
   method: "POST",
   headers: {

@@ -4,6 +4,7 @@
 
 import { getSettings } from "./auth";
 import { compressToolResult, type CompressionMode } from "./compression";
+import { applyReaAllow } from "./rea-allow";
 
 type Any = Record<string, any>;
 
@@ -33,16 +34,26 @@ type Settings = {
   custom_system_prompt: string | null;
   headroom_enabled: number;
   headroom_url: string | null;
+  rea_allow_enabled: number;
 };
 
 export async function applyTokenSavers(body: Any, bypass: boolean, mode: CompressionMode = "configured"): Promise<Any> {
-  if (bypass || mode === "off") return body;
   let settings: Settings;
   try {
     settings = getSettings() as unknown as Settings;
   } catch {
     return body;
   }
+
+  // REA allow is its own switch and keeps working when the saver bypass
+  // header asks for the compression savers to be skipped.
+  try {
+    if (settings.rea_allow_enabled) applyReaAllow(body);
+  } catch {
+    /* fail open */
+  }
+
+  if (bypass || mode === "off") return body;
 
   try {
     const localMode = mode === "local" || mode === "aggressive";

@@ -123,7 +123,8 @@ export default function TokenSaver() {
         Savers run after translation on the gateway and fail open: if one errors, the request goes
         through unchanged. Per request, use{" "}
         <code className="font-mono">X-9R-Compression: configured|local|aggressive|off</code>;{" "}
-        <code className="font-mono">X-9r-Token-Saver: off</code> remains a hard bypass.
+        <code className="font-mono">X-9r-Token-Saver: off</code> bypasses the compression savers
+        but not REA allow, which has its own switch.
       </Alert>
 
       <Card className="mt-4 divide-y divide-border px-4">
@@ -175,6 +176,21 @@ export default function TokenSaver() {
             className="w-full rounded-md border border-border-input bg-surface px-3 py-2 text-sm text-text placeholder:text-text-faint focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
           />
           <p className="mt-1 text-right text-xs text-text-faint">{form.customPrompt.length}/4000</p>
+        </SettingRow>
+        <SettingRow
+          title="REA allow"
+          description="Replaces the built-in security-policy paragraphs with REA reverse-engineering guidance and injects it into requests that carry none. Applies even when a request skips the compression savers."
+          checked={form.reaAllow}
+          onChange={(reaAllow) => setForm({ ...form, reaAllow })}
+        >
+          <a
+            href="https://github.com/morluto/rea"
+            target="_blank"
+            rel="noreferrer"
+            className="text-xs font-medium text-accent underline-offset-2 hover:underline"
+          >
+            morluto/rea
+          </a>
         </SettingRow>
         <SettingRow
           title="Headroom — remote compression"
